@@ -1,0 +1,68 @@
+{
+  "name": "dsh-sglang-monitor-xg",
+  "version": "0.1.1",
+  "description": "DSH SGLang 后端观测插件：轮询 /v1/loads 与 /metrics，Web 底栏显示排队/运行请求、KV 与 Mamba 状态使用率、缓存命中率、TTFT/逐 token 延迟、生成吞吐、投机解码接受度与健康徽标（离线/抢占中/显存压力/排队中/正常），sglang_metrics agent 工具 + JSONL 落盘。",
+  "keywords": [
+    "deepseek",
+    "deepseek-harness",
+    "dsh",
+    "plugin",
+    "sglang",
+    "llm",
+    "inference",
+    "monitor",
+    "prometheus",
+    "composer-dock"
+  ],
+  "type": "module",
+  "main": "./lib/index.js",
+  "types": "./lib/types/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./lib/types/index.d.ts",
+      "default": "./lib/index.js"
+    },
+    "./client": {
+      "types": "./lib/types/client/index.d.ts",
+      "default": "./lib/client.js"
+    },
+    "./package.json": "./package.json"
+  },
+  "files": [
+    "lib",
+    "src",
+    "cordis.patch.yml",
+    "scripts/build.sh",
+    "README.md",
+    "LICENSE"
+  ],
+  "license": "MIT",
+  "author": "dsh-sglang-monitor-xg contributors",
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    },
+    "client": {
+      "inject": [
+        "@deepseek-ai/dsh-client-runtime",
+        "@deepseek-ai/dsh-client-ui-conversation",
+        "@deepseek-ai/dsh-client-ui-slots",
+        "@deepseek-ai/dsh-client-locale"
+      ],
+      "platform": "web"
+    }
+  },
+  "scripts": {
+    "build": "powershell -NoProfile -ExecutionPolicy Bypass -File scripts/build.ps1",
+    "build:sh": "bash scripts/build.sh",
+    "test": "node --test tests/logic.spec.mjs",
+    "build:client": "tsdown"
+  },
+  "devDependencies": {
+    "@types/node": "^24.13.3",
+    "@types/react": "~18.3.1",
+    "@types/react-dom": "~18.3.0",
+    "tsdown": "^0.22.14",
+    "typescript": "^6.0.3"
+  }
+}

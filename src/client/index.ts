@@ -1,0 +1,302 @@
+/**
+ * dsh-sglang-monitor-xg client entry: installs stylesheet and locale, then
+ * registers the SGLang bar on `conversation.composer.dock` (id
+ * 'sglang-monitor', order 2 — the built-in stats line is 0, the system
+ * monitor bar is 1).
+ *
+ * @module dsh-sglang-monitor-xg/client
+ */
+
+import { en, NS, zh } from './locales.ts'
+import { SglangBar } from './SglangBar.tsx'
+// Type-only: 拉入 ui-conversation 的 SlotMap 合并（composer.dock 槽位声明）。
+import type {} from '@deepseek-ai/dsh-client-ui-conversation/client'
+
+/** Structural slots face (register/inject) — matches the runtime SlotRegistry. */
+type SlotsService = {
+  inject(key: string, callback: () => () => void): () => void
+  register(options: Record<string, unknown>, component: unknown): () => void
+}
+
+type ClientContext = {
+  slots: SlotsService
+  locale: {
+    register(ns: string, dictionaries: { zh: Record<string, string>; en: Record<string, string> }): void
+    bind(ns: string): (key: string, params?: Record<string, string | number>) => string
+  }
+  effect(fn: () => void | (() => void), label: string): void
+}
+
+/** Bar + panel styles. Class names prefixed `dsg-` to stay collision-free. */
+const STYLES = `
+.dsg-wrap {
+  display: block;
+  width: 100%;
+  max-width: var(--dsh-composer-card-max-width, 780px);
+  margin: 0 auto;
+  box-sizing: border-box;
+  /* 新 host 的 composer.dock 是横向 flex 条（内置统计 pill + 槽位条目 +
+     上下文百分比排同一行）。flex 0 0 100% 让底栏在条内独占一整行，margin
+     auto 保持居中；旧 host 的块级/纵向布局里 flex 被忽略，行为不变。 */
+  flex: 0 0 100%;
+}
+/* host 的 .dock 是 nowrap：basis 100% 的项不会换行，而是整行横向溢出
+   （底栏内容被挤到侧栏/视口外）。给容器补 flex-wrap: wrap。槽位渲染点带
+   一层 div[data-slot] 锚点（display:contents，布局透明；其子才是 flex
+   项）——.dsg-wrap 的直接父是锚点而非 .dock，容器须经锚点反查：“以
+   composer.dock 锚点为直接子元素的 div”即 host 的 .dock（锚点是契约化的
+   可寻址接缝）。首位选择器兜底宿主去掉锚点的形态（条目直接为 .dock 子
+   元素），两者命中同一目标、互不冲突。特异性 (0,1,2)/(0,1,1) 均高于
+   host 的 .dock 类 (0,1,0)。 */
+div:has(> div[data-slot='conversation.composer.dock']),
+div:has(> .dsg-wrap) {
+  flex-wrap: wrap;
+}
+/* wrap 生效后，dock 的末个子元素（内置 ContextMeter）会独自占一行：
+   order -1 把它拉回第 1 行，与统计 pill 组成居中的首行条带；:not 守卫
+   保证槽位锚点/兄弟监控条不会被误拉。 */
+div:has(> div[data-slot='conversation.composer.dock'])
+  > :last-child:not(div[data-slot='conversation.composer.dock']),
+div:has(> .dsg-wrap) > :last-child:not(.dsm-wrap):not(.dsg-wrap) {
+  order: -1;
+}
+.dsg-bar {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  width: 100%;
+  margin: 0;
+  padding: 4px 0 0;
+  border: none;
+  background: transparent;
+  font: inherit;
+  font-size: 12px;
+  line-height: 20px;
+  color: var(--dsw-alias-label-tertiary, #9aa0aa);
+  font-variant-numeric: tabular-nums;
+  cursor: pointer;
+  text-align: center;
+}
+.dsg-bar:hover {
+  color: var(--dsw-alias-label-secondary, #c8ccd4);
+}
+.dsg-row {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: center;
+  align-items: center;
+  column-gap: 8px;
+  row-gap: 2px;
+  width: 100%;
+}
+.dsg-seg {
+  display: inline-block;
+  white-space: nowrap;
+}
+/* 固定段宽：数字位数变化（1% ↔ 100%）不引起整条伸缩 */
+.dsg-host {
+  min-width: 7em;
+  color: var(--dsw-alias-label-tertiary, #9aa0aa);
+}
+.dsg-model {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  white-space: nowrap;
+  font-weight: 600;
+}
+.dsg-model .dsg-dot {
+  width: 7px;
+  height: 7px;
+}
+.dsg-fixed-kv {
+  min-width: 18em;
+}
+.dsg-fixed-hit {
+  min-width: 5.2em;
+}
+.dsg-fixed-lat {
+  min-width: 11em;
+}
+.dsg-fixed-spec {
+  min-width: 5.6em;
+}
+.dsg-fixed-phase {
+  min-width: 5.8em;
+  font-weight: 600;
+}
+.dsg-err {
+  color: var(--dsw-alias-label-tertiary, #9aa0aa);
+  max-width: 26em;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.dsg-sep {
+  color: var(--dsw-alias-border-l3, rgba(0, 0, 0, 0.25));
+}
+.dsg-badge {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+  font-weight: 600;
+  /* 固定宽：中英文本长度差异大（正常 ↔ memory pressure），
+     状态切换不引起整条伸缩 */
+  min-width: 8.8em;
+}
+.dsg-dot {
+  display: inline-block;
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  box-shadow: 0 0 0 2px color-mix(in srgb, currentColor 12%, transparent);
+}
+.dsg-panel {
+  margin: 4px auto 0;
+  max-width: 100%;
+  padding: 10px 12px;
+  border: 1px solid var(--dsw-alias-border-l2, rgba(0, 0, 0, 0.12));
+  border-radius: 10px;
+  background: var(--dsw-alias-bg-layer-1, #ffffff);
+  font-size: 12px;
+  color: var(--dsw-alias-label-primary, #1a1d24);
+  color-scheme: light dark;
+}
+.dsg-server + .dsg-server {
+  margin-top: 14px;
+  padding-top: 10px;
+  border-top: 1px solid var(--dsw-alias-border-l2, rgba(0, 0, 0, 0.08));
+}
+.dsg-panel-title {
+  margin: 0 0 8px;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--dsw-alias-label-secondary, #5b6472);
+}
+.dsg-sub {
+  font-weight: 400;
+}
+.dsg-panel-empty {
+  padding: 6px 0;
+  color: var(--dsw-alias-label-tertiary, #9aa0aa);
+}
+.dsg-cols {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 16px;
+  align-items: flex-start;
+  margin-bottom: 8px;
+}
+.dsg-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+}
+.dsg-table th,
+.dsg-table td {
+  padding: 4px 10px;
+  text-align: left;
+  border-bottom: 1px solid var(--dsw-alias-border-l2, rgba(0, 0, 0, 0.08));
+  white-space: nowrap;
+}
+.dsg-table th {
+  font-weight: 500;
+  color: var(--dsw-alias-label-tertiary, #9aa0aa);
+}
+.dsg-table .dsg-num {
+  text-align: right;
+}
+.dsg-profile {
+  width: auto;
+  min-width: 16em;
+}
+.dsg-profile td.dsg-key {
+  color: var(--dsw-alias-label-tertiary, #9aa0aa);
+  padding-right: 14px;
+}
+.dsg-profile td.dsg-num {
+  max-width: 22em;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.dsg-summary {
+  flex: 1;
+  min-width: 20em;
+  color: var(--dsw-alias-label-secondary, #5b6472);
+}
+.dsg-close {
+  margin-top: 8px;
+  padding: 4px 14px;
+  border: 1px solid var(--dsw-alias-border-l2, rgba(0, 0, 0, 0.12));
+  border-radius: 6px;
+  background: transparent;
+  color: var(--dsw-alias-label-secondary, #5b6472);
+  font-size: 12px;
+  cursor: pointer;
+}
+.dsg-close:hover {
+  border-color: var(--dsw-alias-label-secondary, #5b6472);
+}
+/* Prefill 会话归属块（跨后端全局） */
+.dsg-prefill {
+  margin-top: 12px;
+  padding-top: 10px;
+  border-top: 1px solid var(--dsw-alias-border-l2, rgba(0, 0, 0, 0.08));
+}
+.dsg-prefill-table {
+  margin-top: 4px;
+}
+.dsg-conf {
+  display: inline-block;
+  min-width: 5.4em;
+  padding: 0 6px;
+  border-radius: 4px;
+  font-size: 11px;
+  font-weight: 600;
+  text-align: center;
+  white-space: nowrap;
+}
+.dsg-conf-exact {
+  color: #2c8a45;
+  background: color-mix(in srgb, #46a758 14%, transparent);
+}
+.dsg-conf-ambiguous {
+  color: #b0790a;
+  background: color-mix(in srgb, #e8b339 16%, transparent);
+}
+.dsg-conf-external {
+  color: #6b7280;
+  background: color-mix(in srgb, #9aa0aa 16%, transparent);
+}
+.dsg-prefill-inflight {
+  margin-top: 6px;
+  color: var(--dsw-alias-label-secondary, #5b6472);
+}
+.dsg-inflight-item + .dsg-inflight-item::before {
+  content: ' · ';
+}
+`
+
+function installStyles(): () => void {
+  const style = document.createElement('style')
+  style.dataset.plugin = 'dsh-sglang-monitor-xg'
+  style.textContent = STYLES
+  document.head.appendChild(style)
+  return () => { style.remove() }
+}
+
+/** Client services required by this plugin. */
+export const inject = ['slots', 'locale']
+
+/** Register the SGLang bar on the composer dock. */
+export function apply(ctx: ClientContext): void {
+  ctx.effect(installStyles, 'dsh-sglang-monitor-xg: styles')
+  ctx.effect(() => ctx.locale.register(NS, { zh, en }), 'dsh-sglang-monitor-xg: locale')
+  ctx.slots.inject('conversation.composer.dock', () => ctx.slots.register({
+    name: 'conversation.composer.dock',
+    id: 'sglang-monitor',
+    order: 2,
+    locale: NS,
+  }, SglangBar))
+}
