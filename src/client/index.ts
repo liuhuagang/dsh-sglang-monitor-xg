@@ -1,8 +1,9 @@
 /**
  * dsh-sglang-monitor-xg client entry: installs stylesheet and locale, then
  * registers the SGLang bar on `conversation.composer.dock` (id
- * 'sglang-monitor', order 2 — the built-in stats line is 0, the system
- * monitor bar is 1).
+ * 'sglang-monitor', order 3 — below the built-in activity(0)/usage(1) stat
+ * pills and the system monitor bar at order 2; DSH v0.2.0 split the single
+ * 'stats' entry into two).
  *
  * @module dsh-sglang-monitor-xg/client
  */
@@ -293,10 +294,12 @@ export const inject = ['slots', 'locale']
 export function apply(ctx: ClientContext): void {
   ctx.effect(installStyles, 'dsh-sglang-monitor-xg: styles')
   ctx.effect(() => ctx.locale.register(NS, { zh, en }), 'dsh-sglang-monitor-xg: locale')
+  // DSH v0.2.0 起内置统计拆成 activity(order 0)、usage(order 1)；system-monitor
+  // 条在 order 2。本条取 order 3 保持三条从上到下：内置 pill → 系统条 → SGLang 条。
   ctx.slots.inject('conversation.composer.dock', () => ctx.slots.register({
     name: 'conversation.composer.dock',
     id: 'sglang-monitor',
-    order: 2,
+    order: 3,
     locale: NS,
   }, SglangBar))
 }

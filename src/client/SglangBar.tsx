@@ -1,7 +1,8 @@
 /**
  * The SGLang monitor bar: a `conversation.composer.dock` entry (id
- * 'sglang-monitor', order 2 — right of the built-in stats line at 0 and the
- * system monitor at 1) that polls the host's snapshot every 2s and renders
+ * 'sglang-monitor', order 3 — below the built-in activity(0)/usage(1) stat
+ * pills and the system monitor bar at 2) that polls the host's snapshot
+ * every 2s and renders
  * per backend: model, queue/running requests, KV + Mamba state usage,
  * prefix-cache hit rate (cumulative primary; the last-batch engine gauge is
  * in the tooltip and the sample table), window TTFT + generation throughput,
