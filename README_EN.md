@@ -74,7 +74,7 @@ directly visible as well.
 | `GET /v1/loads` | primary scheduler state (running/waiting/retracted requests, token usage, cache hit rate, throughput, memory layout, spec stats; aggregated across dp-ranks; also `num_waiting_uncached_tokens` — the key signal for phase inference, see "Phase inference"; `total_prefill_uncached_tokens` is informational only — the engine accumulates it only on steps preceded by another prefill, so single-chunk prefills undercount it, and it is NOT an attribution data source) |
 | `GET /metrics` | `sglang:*` gauge supplements (e.g. `mamba_usage` only exists here) + latency histogram `_sum/_count` deltas → window means (TTFT / ITL / E2E / queue) + `prefill_effective_tokens_total` counter deltas → cumulative prefix-cache hit rate (summed across ranks; re-anchored on counter regression) + `time_to_first_token_seconds` count deltas → prefill events (completions) + `uncached_prompt_tokens_histogram` `_sum/_count` deltas → exact uncached token sum + request count (observed per request at completion) + `kv_evictable_tokens` (evictable cache in the pool) → KV pool occupancy and free headroom (pool − running − evictable) + `evicted_tokens_total` counter delta → per-tick evictions (the "evicting" badge) |
 | `GET /get_model_info` + `GET /get_server_info` | static config profile (refreshed only on (re)connect — low-churn data) |
-| DSH session event stream (`session/created` + `session/event`) | the DSH-side timeline for prefill attribution: `step/start` (call open) → `assistant/chunk` (first token) → `assistant/message` (close + usage + route), plus `request/context` (route) and `session/title` (display title) |
+| DSH session event stream (`session/created` + `session/event`) | the DSH-side timeline for prefill attribution: `step/start` (call open) → `assistant/message` (its embedded `stream` supplies the first-token time; closes the call + usage + route), plus `request/context` (route) and `session/title` (display title) |
 
 The backend needs `--enable-metrics` for `/metrics` (XGLLMEval's
 `Scripts/sglang/server_args.sh` enables it); without it the plugin still
@@ -87,10 +87,12 @@ works — `/v1/loads` provides the scheduler state, latency segments show —.
 cd plugins\dsh-sglang-monitor-xg
 npm run build
 
-# 2. Copy the built package into the web profile's node_modules
-#    (whole directory, excluding the build-junction node_modules) and make
-#    sure cordis.patch.yml contains the insert entry (see Config below; the
-#    default server http://127.0.0.1:30000 is XGLLMEval's local SGLang)
+# 2. No copy needed: the web profile declares this plugin as a `link:`
+#    dependency (migrated 2026-10-12; node_modules/dsh-sglang-monitor-xg is
+#    a symlink into this repo's plugins/dsh-sglang-monitor-xg) — a passing
+#    build is the deployment. Make sure cordis.patch.yml contains the insert
+#    entry (see Config below; the default server http://127.0.0.1:30000 is
+#    XGLLMEval's local SGLang)
 
 # 3. Restart DSH Web; on any session page the SGL row appears under the
 #    composer:
@@ -269,10 +271,13 @@ sides are:
   observed per request at COMPLETION, so long decodes push a prefill's size
   into a later tick).
 - **DSH side (which session was in flight)**: the session event stream keeps
-  a call ledger — `step/start` opens a call (turn/step key), a token-delta
-  `assistant/chunk` records the DSH-side first-token time, and
-  `assistant/message` closes it with usage + route; `session/title` supplies
-  the display title.
+  a call ledger — `step/start` opens a call (turn/step key), the DSH-side
+  first-token time is taken from the first token record of the compact stream
+  embedded in `assistant/message` (the current event vocabulary has no
+  `assistant/chunk`: live increments travel over the cordis event
+  `agent/assistant-stream`, and the durable form is the `stream` of
+  `assistant/message`), and that same event closes the call with usage +
+  route; `session/title` supplies the display title.
 
 Attribution rule (pure function `attributePrefills`): a candidate is a DSH
 call started within `[event time − 3 min, event time + 3 s]` that was still
@@ -332,7 +337,9 @@ npm test        # node --test (31 pure-logic cases: Prometheus parse/deltas/cumu
 - Build scripts junction type deps from the DSH checkout (default
   `D:\deepseek-harness`, overridable via `$env:DSH_CHECKOUT`) and borrow its
   tsc/tsdown — the plugin dir needs no `npm install`
-- When deployed as a node_modules copy: rebuild, re-copy `lib/`, restart DSH
+- The web profile deploys this plugin as a `link:` symlink (the
+  node_modules entry is this repo's directory): after code changes, rebuild
+  and restart DSH — do not copy `lib/` into `node_modules/`
 
 ### Key technical decisions
 

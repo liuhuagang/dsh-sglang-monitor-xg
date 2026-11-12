@@ -371,6 +371,34 @@ function callKey(sessionId: string, turn: number, step: number): string {
 }
 
 /**
+ * 内嵌压缩流（上游 `AssistantStreamRecord[]`）里首个 token 的时间。
+ *
+ * 现事件词表里没有 `assistant/chunk`（只有 `assistant/attempt` /
+ * `assistant/message`）：直播增量走 cordis `agent/assistant-stream`，落盘形态是
+ * `assistant/message` 携带的 `stream`。连续 delta 被打包成 runs（`text-chunks` /
+ * `reasoning-chunks`：`time0` + 逐成员 `dt[]`），非 delta 类型保留为裸 `chunk`
+ * 记录（`time` + `chunk`）。TTFT 因此从这条流读取。
+ */
+export function firstTokenTimeFromStream(stream: unknown): number | null {
+  if (!Array.isArray(stream)) return null
+  for (const record of stream) {
+    if (typeof record !== 'object' || record === null) continue
+    const r = record as Record<string, unknown>
+    if (r['type'] === 'text-chunks' || r['type'] === 'reasoning-chunks') {
+      const texts = r['texts']
+      if (Array.isArray(texts) && texts.length > 0 && Number.isFinite(r['time0'])) return r['time0'] as number
+      continue
+    }
+    if (r['type'] !== 'chunk' || !Number.isFinite(r['time'])) continue
+    const chunk = r['chunk']
+    if (typeof chunk !== 'object' || chunk === null) continue
+    const type = (chunk as Record<string, unknown>)['type']
+    if (type === 'text-delta' || type === 'reasoning-delta') return r['time'] as number
+  }
+  return null
+}
+
+/**
  * Feed one session event into the call ledger (bulk replay and live
  * increments share this path; unknown event types are ignored).
  * Recognized: session/title, request/context, step/start, assistant/chunk
@@ -422,18 +450,6 @@ export function ledgerApplyEvent(
       })
       break
     }
-    case 'assistant/chunk': {
-      const turn = data['turn']
-      const step = data['step']
-      const chunk = data['chunk']
-      if (typeof turn !== 'number' || typeof step !== 'number') break
-      if (typeof chunk !== 'object' || chunk === null) break
-      const ctype = (chunk as Record<string, unknown>)['type']
-      if (ctype !== 'text-delta' && ctype !== 'reasoning-delta') break
-      const call = ledger.calls.get(callKey(sessionId, turn, step))
-      if (call !== undefined && call.firstTokenAt === null) call.firstTokenAt = event.time
-      break
-    }
     case 'assistant/message': {
       const turn = data['turn']
       const step = data['step']
@@ -441,6 +457,11 @@ export function ledgerApplyEvent(
       const call = ledger.calls.get(callKey(sessionId, turn, step))
       if (call === undefined || call.closedAt !== null) break
       call.closedAt = event.time
+      // 首 token 时刻取自内嵌压缩流（词表里没有 assistant/chunk，见 firstTokenTimeFromStream）
+      if (call.firstTokenAt === null) {
+        const firstToken = firstTokenTimeFromStream(data['stream'])
+        if (firstToken !== null) call.firstTokenAt = firstToken
+      }
       const usage = data['usage']
       if (typeof usage === 'object' && usage !== null) {
         const inTok = (usage as Record<string, unknown>)['inputTokens']

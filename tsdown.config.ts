@@ -23,7 +23,6 @@ export default {
       '@deepseek-ai/cordis',
       '@deepseek-ai/dsh-client-ui-slots',
       '@deepseek-ai/dsh-client-ui-primitives',
-      '@deepseek-ai/dsh-client-runtime/client',
     ],
     alwaysBundle: (specifier) => ![
       'react',
@@ -33,7 +32,6 @@ export default {
       '@deepseek-ai/cordis',
       '@deepseek-ai/dsh-client-ui-slots',
       '@deepseek-ai/dsh-client-ui-primitives',
-      '@deepseek-ai/dsh-client-runtime/client',
     ].includes(specifier),
   },
   outputOptions: {

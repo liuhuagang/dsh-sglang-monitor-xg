@@ -42,7 +42,6 @@ Ensure-Junction "$nm\@deepseek-ai\dsh-host-webserver" "$DSH_CHECKOUT\packages\ho
 Ensure-Junction "$nm\@deepseek-ai\dsh-session" "$DSH_CHECKOUT\packages\core\session"
 
 # --- client 类型依赖 ---
-Ensure-Junction "$nm\@deepseek-ai\dsh-client-runtime" "$DSH_CHECKOUT\packages\client\runtime"
 Ensure-Junction "$nm\@deepseek-ai\dsh-client-ui-slots" "$DSH_CHECKOUT\packages\client\ui-slots"
 Ensure-Junction "$nm\@deepseek-ai\dsh-client-ui-conversation" "$DSH_CHECKOUT\packages\client\ui-conversation"
 Ensure-Junction "$nm\@deepseek-ai\dsh-client-locale" "$DSH_CHECKOUT\packages\client\locale"

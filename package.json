@@ -1,6 +1,6 @@
 {
   "name": "dsh-sglang-monitor-xg",
-  "version": "0.4.3",
+  "version": "0.4.4",
   "description": "DSH SGLang 后端观测插件：轮询 /v1/loads 与 /metrics，Web 底栏显示排队/运行请求、KV 与 Mamba 状态使用率、缓存命中率、TTFT/逐 token 延迟、生成吞吐、投机解码接受度与健康徽标（离线/抢占中/显存压力/排队中/正常），sglang_metrics agent 工具 + JSONL 落盘。",
   "keywords": [
     "deepseek",
@@ -44,7 +44,6 @@
     },
     "client": {
       "inject": [
-        "@deepseek-ai/dsh-client-runtime",
         "@deepseek-ai/dsh-client-ui-conversation",
         "@deepseek-ai/dsh-client-ui-slots",
         "@deepseek-ai/dsh-client-locale"

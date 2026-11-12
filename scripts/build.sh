@@ -53,7 +53,6 @@ link_dir "$NM/@deepseek-ai/dsh-host-webserver" "$CHECKOUT/packages/host/webserve
 link_dir "$NM/@deepseek-ai/dsh-session" "$CHECKOUT/packages/core/session"
 
 # client 类型依赖
-link_dir "$NM/@deepseek-ai/dsh-client-runtime" "$CHECKOUT/packages/client/runtime"
 link_dir "$NM/@deepseek-ai/dsh-client-ui-slots" "$CHECKOUT/packages/client/ui-slots"
 link_dir "$NM/@deepseek-ai/dsh-client-ui-conversation" "$CHECKOUT/packages/client/ui-conversation"
 link_dir "$NM/@deepseek-ai/dsh-client-locale" "$CHECKOUT/packages/client/locale"

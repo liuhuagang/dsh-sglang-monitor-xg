@@ -58,7 +58,7 @@ SGLang 跑本地大模型（如 XGLLMEval 的 Qwen3.8-27B / WSL / 30000 端口�
 | `GET /v1/loads` | 调度器状态主源（运行/等待/抢占请求、token 使用率、缓存命中、吞吐、显存分布、投机统计；跨 dp-rank 求和/取最值；另含 `num_waiting_uncached_tokens` 排队未命中 token——阶段判定的关键信号，见「阶段推断」；`total_prefill_uncached_tokens` 仅作参考信息——引擎仅在"上一步也是 prefill"的步上累加，单 chunk prefill 会漏计，不作为归属数据源） |
 | `GET /metrics` | `sglang:*` gauge 补充（如 `mamba_usage` 仅此处有）+ 延迟直方图 `_sum/_count` 差分 → 窗口均值（TTFT / 逐 token / E2E / 排队）+ `prefill_effective_tokens_total` 计数差分 → 累计前缀缓存命中率（跨 rank 求和；计数回退自动重新锚定）+ `time_to_first_token_seconds` 计数差分 → prefill 事件（完成数）+ `uncached_prompt_tokens_histogram` `_sum/_count` 差分 → uncached token 精确和 + 请求数（按请求完成时观测）+ `kv_evictable_tokens`（池内可驱逐缓存）→ KV 池占用与空闲余量（池 − 运行 − 可驱逐）+ `evicted_tokens_total` 计数差分 → 本 tick 驱逐量（缓存驱逐徽标） |
 | `GET /get_model_info` + `GET /get_server_info` | 静态配置画像（仅在上线/重连时刷新，低变更数据） |
-| DSH 会话事件流（`session/created` + `session/event`） | Prefill 会话归属的 DSH 侧时间线：`step/start`（调用开始）→ `assistant/chunk`（首 token）→ `assistant/message`（结束 + usage + 路由），辅以 `request/context`（路由）与 `session/title`（标题） |
+| DSH 会话事件流（`session/created` + `session/event`） | Prefill 会话归属的 DSH 侧时间线：`step/start`（调用开始）→ `assistant/message`（内嵌 `stream` 给出首 token 时刻；关闭调用 + usage + 路由），辅以 `request/context`（路由）与 `session/title`（标题） |
 
 后端需要 `--enable-metrics` 才能提供 `/metrics`（XGLLMEval 的
 `Scripts/sglang/server_args.sh` 已启用）；未启用时插件仍工作（`/v1/loads`
@@ -71,7 +71,9 @@ SGLang 跑本地大模型（如 XGLLMEval 的 Qwen3.8-27B / WSL / 30000 端口�
 cd plugins\dsh-sglang-monitor-xg
 npm run build
 
-# 2. 拷贝到 web profile 的 node_modules（整目录，排除构建 junction 的 node_modules）
+# 2. 无需拷贝：web profile 已把本插件声明为 link: 依赖（2026-10-12 迁移，
+#    node_modules/dsh-sglang-monitor-xg 是本仓库 plugins/dsh-sglang-monitor-xg
+#    的符号链接），构建通过即完成部署；
 #    并确认 cordis.patch.yml 含 insert 条目（见下方配置；缺省服务器
 #    http://127.0.0.1:30000 即 XGLLMEval 的本地 SGLang）
 
@@ -217,9 +219,11 @@ SGLang 不暴露逐请求身份（请求 id 不出现在 `/v1/loads` 或 `/metri
   精确和，Δcount 即完成请求数（两者跨 label 变体求和；注意该直方图按
   **请求完成时**观测，长 decode 会把 prefill 的尺寸推入后续 tick）
 - **DSH 侧（那时哪个会话在飞）**：会话事件流维护调用台账——
-  `step/start` 开启调用（turn/step 键），`assistant/chunk` 的
-  token-delta 记录 DSH 侧首 token 时间，`assistant/message` 关闭并记录
-  usage 与路由；`session/title` 提供展示标题
+  `step/start` 开启调用（turn/step 键），DSH 侧首 token 时间取自
+  `assistant/message` 内嵌压缩流里的第一个 token 记录（现事件词表没有
+  `assistant/chunk`：直播增量走 cordis `agent/assistant-stream`，落盘形态是
+  `assistant/message` 的 `stream`），同一事件关闭调用并记录 usage 与路由；
+  `session/title` 提供展示标题
 
 归属判据（纯函数 `attributePrefills`）：候选 = 开始于
 `[事件时刻 − 3 分钟, 事件时刻 + 3 秒]` 内、且在事件时刻仍开放
@@ -268,7 +272,8 @@ npm test        # node --test（纯逻辑层 31 个用例：Prometheus 解析/�
   `tests/logic.spec.mjs`
 - 构建脚本从 DSH checkout（默认 `D:\deepseek-harness`，`$env:DSH_CHECKOUT`
   可覆盖）junction 类型依赖并借用其 tsc/tsdown，本插件目录无需 `npm install`
-- 部署为 node_modules 拷贝时：改代码后重新构建并重新拷贝 `lib/` + 重启 DSH 生效
+- web profile 以 link: 符号链接部署（node_modules 里的插件目录即本仓库目录）：
+  改代码后重新构建 + 重启 DSH 即生效，勿向 `node_modules/` 拷贝 `lib/`
 
 ### 关键技术决策
 

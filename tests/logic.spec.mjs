@@ -19,6 +19,7 @@ import {
   computePhase,
   evictionSince,
   extractGauges,
+  firstTokenTimeFromStream,
   histogramWindows,
   kvFreeTokens,
   latencyFromWindows,
@@ -600,6 +601,18 @@ test('prefillEventsSince: idle, regression and missing-metrics handling', () => 
   assert.equal(missed.state, reset.state)
 })
 
+test('firstTokenTimeFromStream: packed run takes time0, raw chunk takes time, non-token records skipped', () => {
+  assert.equal(firstTokenTimeFromStream([
+    { type: 'chunk', time: 100, chunk: { type: 'usage', usage: { inputTokens: 1, outputTokens: 1 } } },
+    { type: 'reasoning-chunks', time0: 250, dt: [0, 10], texts: ['r1', 'r2'] },
+    { type: 'text-chunks', time0: 300, dt: [0], texts: ['t'] },
+  ]), 250)
+  assert.equal(firstTokenTimeFromStream([{ type: 'chunk', time: 420, chunk: { type: 'reasoning-delta', index: 0, text: 'x' } }]), 420)
+  assert.equal(firstTokenTimeFromStream([{ type: 'text-chunks', time0: 10, dt: [], texts: [] }]), null)
+  assert.equal(firstTokenTimeFromStream(undefined), null)
+  assert.equal(firstTokenTimeFromStream([null, { type: 'unknown' }]), null)
+})
+
 test('ledgerApplyEvent: title / route / call lifecycle', () => {
   const L = newCallLedger()
   ledgerApplyEvent(L, 's1', { time: 1000, type: 'session/title', data: { title: 'my session' } })
@@ -610,14 +623,40 @@ test('ledgerApplyEvent: title / route / call lifecycle', () => {
   assert.equal(call.startedAt, 3000)
   assert.equal(call.provider, 'sglang') // inherited from the session route
   assert.equal(call.closedAt, null)
-  // token-delta stamps firstTokenAt exactly once
-  ledgerApplyEvent(L, 's1', { time: 3500, type: 'assistant/chunk', data: { turn: 1, step: 1, chunk: { type: 'text-delta', text: 'a' } } })
-  ledgerApplyEvent(L, 's1', { time: 4000, type: 'assistant/chunk', data: { turn: 1, step: 1, chunk: { type: 'text-delta', text: 'b' } } })
+  // 首 token 时刻来自 assistant/message 的内嵌压缩流（现词表里没有 assistant/chunk，
+  // 直播增量走 cordis agent/assistant-stream，落盘是 message + stream）
+  ledgerApplyEvent(L, 's1', {
+    time: 9000,
+    type: 'assistant/message',
+    data: {
+      turn: 1,
+      step: 1,
+      usage: { inputTokens: 1234, outputTokens: 10 },
+      message: { source: { provider: 'sglang', model: 'qwen3.8-27b' } },
+      stream: [
+        // 非 delta 类型保留为裸 chunk 记录：usage 不算首 token
+        { type: 'chunk', time: 3300, chunk: { type: 'usage', usage: { inputTokens: 1234, outputTokens: 10 } } },
+        // 连续 delta 打包成 run：time0 即首 token 时刻
+        { type: 'text-chunks', time0: 3500, dt: [0, 200], texts: ['a', 'b'] },
+      ],
+    },
+  })
   assert.equal(call.firstTokenAt, 3500)
-  // usage chunks do not count as first token
+  // 流里没有任何 token delta → firstTokenAt 保持 null
   ledgerApplyEvent(L, 's2', { time: 1, type: 'step/start', data: { turn: 1, step: 1 } })
-  ledgerApplyEvent(L, 's2', { time: 2, type: 'assistant/chunk', data: { turn: 1, step: 1, chunk: { type: 'usage', usage: { inputTokens: 5 } } } })
+  ledgerApplyEvent(L, 's2', {
+    time: 2,
+    type: 'assistant/message',
+    data: {
+      turn: 1,
+      step: 1,
+      usage: { inputTokens: 5, outputTokens: 0 },
+      message: {},
+      stream: [{ type: 'chunk', time: 2, chunk: { type: 'finish', reason: { kind: 'stop' } } }],
+    },
+  })
   assert.equal(L.calls.get('s2\u00001\u00001').firstTokenAt, null)
+  assert.equal(L.calls.get('s2\u00001\u00001').inputTokens, 5)
   // close with usage + message.source; the second close is ignored
   ledgerApplyEvent(L, 's1', { time: 9000, type: 'assistant/message', data: { turn: 1, step: 1, usage: { inputTokens: 1234, outputTokens: 10 }, message: { source: { provider: 'sglang', model: 'qwen3.8-27b' } } } })
   assert.equal(call.closedAt, 9000)
