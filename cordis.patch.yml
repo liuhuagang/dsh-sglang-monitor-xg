@@ -1,19 +1,25 @@
-# dsh-sglang-monitor-xg：SGLang 后端观测（/v1/loads + /metrics 轮询）
-# 提供 Web 底栏（队列/运行请求、KV 与 Mamba 状态使用率、缓存命中、TTFT/吞吐、
-# 投机接受度、健康徽标）、sglang_metrics 工具与采样 JSONL 落盘。
+# dsh-engine-monitor-xg：多引擎后端观测（SGLang / Strata / Basalt / NInfer）
+# 轮询 /v1/loads + /metrics（SGLang）、/metrics（Strata/Basalt）或
+# /stats + /metrics（NInfer），引擎自动识别；
+# 在役本地后端自动跟随（单卡分时，在线者即在役者，换线无需改配置）。
+# 提供 Web 底栏（排队/运行请求、KV 使用率与驱逐、缓存命中、TTFT/吞吐、
+# 投机接受度、健康徽标）、engine_metrics 工具（sglang_metrics 兼容别名）
+# 与采样 JSONL 落盘。
 - insert:
-    - id: dsh-sglang-monitor-xg
-      name: 'dsh-sglang-monitor-xg'
+    - id: dsh-engine-monitor-xg
+      name: 'dsh-engine-monitor-xg'
       config:
-        # 后端基址（单个或多个；默认 XGLLMEval 的本地 SGLang 30000，
-        # 见 XGLLMEval/Scripts/sglang/server_args.sh）
-        servers:
-          - 'http://127.0.0.1:30000'
-        # 轮询间隔（毫秒，500–60000；/v1/loads 与 /metrics 各一次）
+        # 后端基址（单个或多个）。缺省 = 自动探测 XGLLMEval 四个本地引擎：
+        #   http://127.0.0.1:30000（SGLang）/ :8081（Strata）/ :8083（Basalt）
+        #   / :8082（NInfer；stats 与主 API 同址）
+        # 显式列表覆盖缺省。
+        # servers:
+        #   - 'http://127.0.0.1:30000'
+        # 轮询间隔（毫秒，500–60000）
         intervalMs: 2000
-        # 内存环形缓冲条数（每点含全部后端；默认 1800 ≈ 2s 间隔下 1 小时）
+        # 内存环形缓冲条数（每点含全部后端候选；默认 1800 ≈ 2s 间隔下 1 小时）
         historySize: 1800
-        # 采样 JSONL 落盘开关（目录 ~/.dsh/dsh-sglang-monitor/）
+        # 采样 JSONL 落盘开关（目录 ~/.dsh/dsh-engine-monitor/）
         persist: true
         # 单次请求超时（毫秒）
         timeoutMs: 3000

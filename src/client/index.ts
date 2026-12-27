@@ -1,15 +1,15 @@
 /**
- * dsh-sglang-monitor-xg client entry: installs stylesheet and locale, then
- * registers the SGLang bar on `conversation.composer.dock` (id
- * 'sglang-monitor', order 3 — below the built-in activity(0)/usage(1) stat
+ * dsh-engine-monitor-xg client entry: installs stylesheet and locale, then
+ * registers the engine monitor bar on `conversation.composer.dock` (id
+ * 'engine-monitor', order 3 — below the built-in activity(0)/usage(1) stat
  * pills and the system monitor bar at order 2; DSH v0.2.0 split the single
  * 'stats' entry into two).
  *
- * @module dsh-sglang-monitor-xg/client
+ * @module dsh-engine-monitor-xg/client
  */
 
 import { en, NS, zh } from './locales.ts'
-import { SglangBar } from './SglangBar.tsx'
+import { EngineBar } from './EngineBar.tsx'
 // Type-only: 拉入 ui-conversation 的 SlotMap 合并（composer.dock 槽位声明）。
 import type {} from '@deepseek-ai/dsh-client-ui-conversation/client'
 
@@ -33,12 +33,15 @@ const STYLES = `
 .dsg-wrap {
   display: block;
   width: 100%;
-  max-width: var(--dsh-composer-card-max-width, 780px);
   margin: 0 auto;
   box-sizing: border-box;
   /* 新 host 的 composer.dock 是横向 flex 条（内置统计 pill + 槽位条目 +
      上下文百分比排同一行）。flex 0 0 100% 让底栏在条内独占一整行，margin
      auto 保持居中；旧 host 的块级/纵向布局里 flex 被忽略，行为不变。 */
+  /* 不得再加 max-width 上限：host 的 .dock 把 --dsh-composer-card-max-width
+     重置为 initial，fallback 780px 会把 flex-basis: 100% 钳到 780px——本条
+     固定段宽合计约 1150px > 780px，被迫在 .dsg-row 内折成两行（2026-12-27
+     截图实证）。全宽 basis 才是独占一行的前提。 */
   flex: 0 0 100%;
 }
 /* host 的 .dock 是 nowrap：basis 100% 的项不会换行，而是整行横向溢出
@@ -86,7 +89,7 @@ div:has(> .dsg-wrap) > :last-child:not(.dsm-wrap):not(.dsg-wrap) {
   flex-wrap: wrap;
   justify-content: center;
   align-items: center;
-  column-gap: 8px;
+  column-gap: 6px;
   row-gap: 2px;
   width: 100%;
 }
@@ -94,37 +97,86 @@ div:has(> .dsg-wrap) > :last-child:not(.dsm-wrap):not(.dsg-wrap) {
   display: inline-block;
   white-space: nowrap;
 }
-/* 固定段宽：数字位数变化（1% ↔ 100%）不引起整条伸缩 */
+/* 固定段宽口径：每段固定 width（按中英双语最坏情况定宽）+ flex:none +
+   overflow 省略号。轮询 tick 的数字位数变化（队列/运行计数、KV%、驱逐量、
+   命中率、TTFT、吞吐、投机值）与换引擎（模型名长度差异大）都不改变段宽与
+   整条总宽——居中的条不再左右移位，flex-wrap 换行数只取决于容器宽度、不随
+   内容跳变（条高度稳定）。极端长值（超长模型名/超长 TTFT 等）省略号截断，
+   悬停 title 显示完整值。调整任一段宽时须重新估中英最坏情况并同步 README
+   开发节。 */
+.dsg-host,
+.dsg-engine,
+.dsg-model,
+.dsg-fixed-phase,
+.dsg-fixed-queue,
+.dsg-fixed-kv,
+.dsg-fixed-hit,
+.dsg-fixed-lat,
+.dsg-fixed-spec,
+.dsg-badge {
+  flex: none;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+/* host 段：127.0.0.1:8082 ≈ 7.7em；更长主机名截断 + 悬停看全值 */
 .dsg-host {
-  min-width: 7em;
+  width: 8em;
   color: var(--dsw-alias-label-tertiary, #9aa0aa);
 }
+/* 引擎标签段（SGLang / Strata / Basalt 专有名词，固定宽防抖） */
+.dsg-engine {
+  width: 4.2em; /* 最宽「未知引擎」4 个 CJK = 4em；SGLang/Basalt ≈ 3.5em */
+  color: var(--dsw-alias-label-tertiary, #9aa0aa);
+  font-weight: 600;
+}
+/* 模型段固定槽位：dot + 名 ≈ 19 个拉丁字符（qwen4-35b-a3b-nvfp4 等常见名
+   完整可见）；换引擎不整条跳变，超长模型名（如带空格的 Basalt id）截断，
+   悬停 title 显示全值 */
 .dsg-model {
   display: inline-flex;
   align-items: center;
   gap: 5px;
+  width: 11.2em; /* 19 字符 ≈ 10.6em + dot/间隙余量 */
   white-space: nowrap;
   font-weight: 600;
+}
+.dsg-model-name {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 .dsg-model .dsg-dot {
   width: 7px;
   height: 7px;
+  flex: none;
 }
-.dsg-fixed-kv {
-  min-width: 18em;
-}
-.dsg-fixed-hit {
-  min-width: 5.2em;
-}
-.dsg-fixed-lat {
-  min-width: 11em;
-}
-.dsg-fixed-spec {
-  min-width: 5.6em;
-}
+/* 阶段段：预填充/解码中/加载中 = 3em；en loading ≈ 3.8em（600 字重） */
 .dsg-fixed-phase {
-  min-width: 5.8em;
+  width: 4.0em;
   font-weight: 600;
+}
+/* 队列段：队列 999 · 运行 999/999 的中英最坏情况（逐 tick 抖动最大来源） */
+.dsg-fixed-queue {
+  width: 11.0em; /* 中英最坏 ≈ 10.4em */
+}
+/* KV 段：SGLang 带 Mamba 最坏情况「KV 运行 100% 驱逐 9999K 状态 100%」；
+   5 位以上驱逐量等极端值截断，恒等式分解悬停可见 */
+.dsg-fixed-kv {
+  width: 16em;
+}
+/* 命中段：命中 100% / hit 100% */
+.dsg-fixed-hit {
+  width: 4.8em; /* 命中 100% ≈ 4.3em */
+}
+/* 延迟段：TTFT 123.4s · 1234t/s 最坏情况；更长 TTFT/吞吐截断 */
+.dsg-fixed-lat {
+  width: 10.4em; /* 最坏 ≈ 9.9em */
+}
+/* 投机段：投机 12.34 / spec 100%（无数据时恒定渲染「投机 —」占位，
+   段与分隔符永不出现/消失，否则空闲↔预填充/解码切换会推挤健康徽标） */
+.dsg-fixed-spec {
+  width: 4.4em; /* 投机 12.34 ≈ 4.1em */
 }
 .dsg-err {
   color: var(--dsw-alias-label-tertiary, #9aa0aa);
@@ -143,7 +195,7 @@ div:has(> .dsg-wrap) > :last-child:not(.dsm-wrap):not(.dsg-wrap) {
   font-weight: 600;
   /* 固定宽：中英文本长度差异大（正常 ↔ memory pressure），
      状态切换不引起整条伸缩 */
-  min-width: 8.8em;
+  width: 8.8em;
 }
 .dsg-dot {
   display: inline-block;
@@ -281,7 +333,7 @@ div:has(> .dsg-wrap) > :last-child:not(.dsm-wrap):not(.dsg-wrap) {
 
 function installStyles(): () => void {
   const style = document.createElement('style')
-  style.dataset.plugin = 'dsh-sglang-monitor-xg'
+  style.dataset.plugin = 'dsh-engine-monitor-xg'
   style.textContent = STYLES
   document.head.appendChild(style)
   return () => { style.remove() }
@@ -290,16 +342,16 @@ function installStyles(): () => void {
 /** Client services required by this plugin. */
 export const inject = ['slots', 'locale']
 
-/** Register the SGLang bar on the composer dock. */
+/** Register the engine monitor bar on the composer dock. */
 export function apply(ctx: ClientContext): void {
-  ctx.effect(installStyles, 'dsh-sglang-monitor-xg: styles')
-  ctx.effect(() => ctx.locale.register(NS, { zh, en }), 'dsh-sglang-monitor-xg: locale')
+  ctx.effect(installStyles, 'dsh-engine-monitor-xg: styles')
+  ctx.effect(() => ctx.locale.register(NS, { zh, en }), 'dsh-engine-monitor-xg: locale')
   // DSH v0.2.0 起内置统计拆成 activity(order 0)、usage(order 1)；system-monitor
-  // 条在 order 2。本条取 order 3 保持三条从上到下：内置 pill → 系统条 → SGLang 条。
+  // 条在 order 2。本条取 order 3 保持三条从上到下：内置 pill → 系统条 → 引擎条。
   ctx.slots.inject('conversation.composer.dock', () => ctx.slots.register({
     name: 'conversation.composer.dock',
-    id: 'sglang-monitor',
+    id: 'engine-monitor',
     order: 3,
     locale: NS,
-  }, SglangBar))
+  }, EngineBar))
 }

@@ -1,29 +1,31 @@
 /**
- * dsh-sglang-monitor-xg host entry: sampler lifecycle + REST API + the
- * `sglang_metrics` tool.
+ * dsh-engine-monitor-xg host entry: sampler lifecycle + REST API + the
+ * `engine_metrics` tool (and the `sglang_metrics` compatibility alias).
  *
  * The host side provides everything the browser cannot:
- *  1. 轮询各 SGLang 后端（/v1/loads + /metrics，默认 2s）：
- *     排队/运行/被抢占请求数、KV 与 Mamba 状态使用率、
- *     缓存命中率（最近 batch + 进程累计）、
- *     生成吞吐、TTFT/逐 token/E2E/排队延迟（采样窗口均值）、
- *     投机解码接受长度/接受率
- *  2. 健康评估（离线 / 抢占中 / 显存压力 / 排队中 / 正常）
- *  3. 静态配置画像（/get_model_info + /get_server_info，重连时刷新）
- *  4. Prefill 会话归属（近似）：TTFT 计数增量 → prefill 事件；
+ *  1. 轮询各本地推理后端（默认 2s）：引擎自动识别（SGLang / Strata /
+ *     Basalt / NInfer，见 engines.ts 适配器层）+ 在役后端自动跟随——本地
+ *     引擎单卡分时（切换 = 停旧起新），在线者即在役者，换线无需改配置
+ *  2. 健康评估（离线 / 排队中 / 正常；SGLang 另有 抢占中 / 显存压力 /
+ *     缓存驱逐——Strata/Basalt 不报告抢占与 KV 池口径，NInfer 的 parked
+ *     （KV 租约挂起）映射抢占字段，相应徽标按各自口径触发）
+ *  3. 静态配置画像（SGLang /get_model_info + /get_server_info；
+ *     Strata/Basalt /health；NInfer /v1/models + /health + /v1/load；
+ *     重连时刷新）
+ *  4. Prefill 会话归属（近似）：TTFT 计数增量 → prefill 事件（全引擎）；
  *     会话事件流（step/start → assistant/message）维护 DSH 调用台账；
  *     时间窗 + 路由 join 出 精确/多候选/外部 三级归属
- *  5. REST API（底栏轮询）：/sglang-monitor/api/{snapshot,history,profile,summary,prefills}
- *  6. JSONL 落盘（~/.dsh/dsh-sglang-monitor/）
- *  7. sglang_metrics 工具：agent 会话内随时查询后端状态（评测归因；
- *     与 dsh-system-monitor-xg 的 system_metrics 互补——那是 GPU 硬件侧，
- *     本工具是引擎调度侧 + prefill 会话归属）
+ *  5. REST API（底栏轮询）：/engine-monitor/api/{snapshot,history,profile,summary,prefills}
+ *  6. JSONL 落盘（~/.dsh/dsh-engine-monitor/）
+ *  7. engine_metrics 工具（+ sglang_metrics 兼容别名）：agent 会话内随时
+ *     查询后端状态（评测归因；与 dsh-system-monitor-xg 的 system_metrics
+ *     互补——那是 GPU 硬件侧，本工具是引擎调度侧 + prefill 会话归属）
  *
  * 会话监听（session/created 批量重放 + session/event 增量）与
- * dsh-session-quality-xg 同构；归属是时间窗近似 join（SGLang 不暴露
+ * dsh-session-quality-xg 同构；归属是时间窗近似 join（各引擎均不暴露
  * 逐请求身份），局限见 README「Prefill 会话归属」。
  *
- * @module dsh-sglang-monitor-xg
+ * @module dsh-engine-monitor-xg
  */
 
 import type { Context } from '@deepseek-ai/cordis'
@@ -32,19 +34,32 @@ import type { Session, SessionEvent } from '@deepseek-ai/dsh-session'
 import type { ServerResponse } from 'node:http'
 // Type-only: 拉入 webServer 服务的模块增强（ctx.webServer 类型）。
 import type {} from '@deepseek-ai/dsh-host-webserver'
+import { ENGINE_LABELS } from './engines.ts'
 import { Ledger } from './ledger.ts'
 import { windowStats } from './logic.ts'
 import { PrefillTrace, type PrefillReport } from './prefill-trace.ts'
-import { SglangSampler } from './sampler.ts'
-import type { Config, SamplePoint, SnapshotResponse, SglangProfile, WindowStats } from './types.ts'
+import { EngineSampler } from './sampler.ts'
+import type { Config, EngineProfile, SamplePoint, SnapshotResponse, WindowStats } from './types.ts'
 
-export const name = 'dsh-sglang-monitor-xg'
+export const name = 'dsh-engine-monitor-xg'
 export const inject = ['webServer', 'tools']
 
-const API_PREFIX = '/sglang-monitor/api'
+const API_PREFIX = '/engine-monitor/api'
+
+/**
+ * 缺省后端候选：XGLLMEval 的本地引擎阵容。四引擎单卡分时（切换 = 停旧
+ * 起新），同一时刻至多一个在线——在线者即在役者，监控自动跟随，换线
+ * 无需改配置。显式 `servers` 列表覆盖缺省。
+ */
+const DEFAULT_SERVERS = [
+  'http://127.0.0.1:30000', // SGLang（qwen4 主档线）
+  'http://127.0.0.1:8081',  // Strata（Flash-Next 线）
+  'http://127.0.0.1:8083',  // Basalt（试验线）
+  'http://127.0.0.1:8082',  // NInfer（Qwen4-35B-A3B NVFP4 线；stats 同址）
+]
 
 export interface HostConfig {
-  /** single base URL or a list; default: local XGLLMEval SGLang backend */
+  /** single base URL or a list; default: the known local engine lineup (see DEFAULT_SERVERS) */
   servers?: string | string[]
   intervalMs?: number
   historySize?: number
@@ -63,7 +78,7 @@ function normalizeServers(raw: string | string[] | undefined): string[] {
 
 function resolveConfig(raw: HostConfig | undefined): Config {
   let servers = normalizeServers(raw?.servers)
-  if (servers.length === 0) servers = ['http://127.0.0.1:30000']
+  if (servers.length === 0) servers = [...DEFAULT_SERVERS]
   return {
     servers,
     intervalMs: Math.max(500, Math.min(60_000, raw?.intervalMs ?? 2000)),
@@ -98,54 +113,78 @@ function fmtNum(x: number | null): string {
   return x === null ? '—' : String(Math.round(x))
 }
 
-/** 模型可读的纯文本渲染（tool 的 Native 内容）。 */
+/** 模型可读的纯文本渲染（tool 的 Native 内容）。引擎感知：字段缺失显 —。 */
 function formatForModel(value: Record<string, unknown>): string {
   const lines: string[] = []
-  const now = value.now as SamplePoint | null
-  const servers = value.servers as SamplePoint['servers'] | []
+  const servers = value.servers as SamplePoint['servers']
   const stats = value.stats as WindowStats[]
-  const profiles = value.profiles as SglangProfile[]
+  const profiles = value.profiles as EngineProfile[]
   lines.push(`时间 ${new Date(value.ts as number).toISOString()}（采样窗口 ${String(value.window)} 个采样点）`)
   if (servers.length === 0) {
     lines.push('尚无采样数据（后端未配置或采样器刚启动）')
-    if (now === null) return lines.join('\n')
   }
+  const offline: string[] = []
   servers.forEach((s, i) => {
     const st = stats[i]
-    lines.push(`── ${s.baseUrl}（${s.health.label}）──`)
+    const prof = profiles[i]
+    const label = ENGINE_LABELS[s.engine] ?? s.engine
     if (s.status === 'offline') {
-      lines.push(`  离线：${s.error ?? '无法连接'}`)
+      offline.push(`${label} ${s.baseUrl}：${s.error ?? '无法连接'}`)
       return
     }
-    const specAlgo = profiles[i]?.speculativeAlgorithm
-    // 预填充阶段附待算 uncached token 量（排队 + 分块 prefill 进行中剩余，
-    // 见 logic.computePhase 注释）——长冷 prefill 期间运行/排队均为 0，
-    // 该量是唯一直接可见的 prefill 进行中信号
+    lines.push(`── ${label} ${s.baseUrl}（${s.health.label}）──`)
+    const specAlgo = prof?.extra['speculative_algorithm']
+    // 预填充阶段附工作量信号：SGLang = 待算 uncached token（排队 + 分块
+    // prefill 进行中剩余，见 logic.computePhase 注释）；Strata/Basalt =
+    // live prefill 吞吐（reading 阶段）
     const uncachedTok = s.waitingUncachedTokens
-    const phaseLabel = s.phase === 'idle' ? '空闲'
-      : s.phase === 'prefill'
-        ? (uncachedTok !== null && uncachedTok > 0
-            ? `预填充（待算 uncached ~${Math.round(uncachedTok / 1000)}K tok）`
-            : '预填充')
-        : '解码中'
-    lines.push(`  模型 ${s.model ?? '—'}，运行 ${fmtNum(s.runningReqs)}/${fmtNum(s.maxRunningRequests)}，排队 ${fmtNum(s.waitingReqs)}，抢占 ${fmtNum(s.retractedReqs)}，阶段 ${phaseLabel}`)
-    const freePart = s.kvFreeTokens !== null
-      ? `，空闲 ${Math.round(s.kvFreeTokens / 1000)}K${s.kvEvictableTokens !== null && s.numUsedTokens !== null && s.maxTotalTokens !== null ? `（运行 ${Math.round(s.numUsedTokens / 1000)}K + 可驱逐缓存 ${Math.round(s.kvEvictableTokens / 1000)}K / 池 ${Math.round(s.maxTotalTokens / 1000)}K）` : ''}`
-      : ''
-    const evictPart = s.evictedTokensWindow !== null && s.evictedTokensWindow > 0
-      ? `，本 tick 驱逐 ${Math.round(s.evictedTokensWindow)} tok`
-      : ''
-    lines.push(`  KV 运行 ${fmtPct(s.tokenUsage)}${s.numUsedTokens !== null && s.maxTotalTokens !== null ? `（${Math.round(s.numUsedTokens / 1000)}K/${Math.round(s.maxTotalTokens / 1000)}K tokens，仅运行请求）` : ''}${freePart}${evictPart}，Mamba 状态 ${fmtPct(s.mambaUsage)}，缓存命中 ${fmtPct(s.cacheHitRate)}（最近 batch）/ 累计 ${fmtPct(s.cacheHitRateCum)}，吞吐 ${s.genThroughput !== null ? `${s.genThroughput.toFixed(0)} tok/s` : '—'}`)
-    lines.push(`  本窗口延迟：TTFT ${fmtMs(s.latency.ttftMs)}，逐 token ${fmtMs(s.latency.itlMs)}，E2E ${fmtMs(s.latency.e2eMs)}，排队等待 ${fmtMs(s.latency.queueMs)}（${s.latency.samples} 个新请求）`)
+    const phaseLabel = s.phase === 'loading' ? '加载中'
+      : s.phase === 'idle' ? '空闲'
+        : s.phase === 'prefill'
+          ? (s.engine === 'sglang' && uncachedTok !== null && uncachedTok > 0
+              ? `预填充（待算 uncached ~${Math.round(uncachedTok / 1000)}K tok）`
+              : s.prefillThroughput !== null
+                ? `预填充（~${s.prefillThroughput.toFixed(0)} tok/s 读入）`
+                : '预填充')
+          : '解码中'
+    lines.push(`  模型 ${s.model ?? '—'}，运行 ${fmtNum(s.runningReqs)}${s.maxRunningRequests !== null ? `/${s.maxRunningRequests}` : ''}，排队 ${fmtNum(s.waitingReqs)}${s.retractedReqs !== null && s.retractedReqs > 0 ? `，抢占 ${fmtNum(s.retractedReqs)}` : ''}，阶段 ${phaseLabel}`)
+    const kvBits: string[] = []
+    if (s.tokenUsage !== null) kvBits.push(`运行 ${fmtPct(s.tokenUsage)}`)
+    if (s.numUsedTokens !== null && s.maxTotalTokens !== null) kvBits.push(`tokens ${Math.round(s.numUsedTokens / 1000)}K/${Math.round(s.maxTotalTokens / 1000)}K（${s.engine === 'ninfer' ? '含保留缓存' : '仅运行'}）`)
+    if (s.kvFreeTokens !== null) kvBits.push(`空闲 ${Math.round(s.kvFreeTokens / 1000)}K`)
+    if (s.evictedTokensWindow !== null && s.evictedTokensWindow > 0) kvBits.push(`本 tick 驱逐 ${Math.round(s.evictedTokensWindow)} tok`)
+    if (s.kvCacheGb !== null) kvBits.push(`KV 缓存 ${s.kvCacheGb.toFixed(1)}G`)
+    if (s.weightGb !== null) kvBits.push(`权重 ${s.weightGb.toFixed(1)}G`)
+    if (s.mambaUsage !== null) kvBits.push(`Mamba 状态 ${fmtPct(s.mambaUsage)}`)
+    if (kvBits.length > 0) lines.push(`  KV ${kvBits.join('，')}`)
+    const hitBits: string[] = []
+    if (s.cacheHitRateCum !== null) hitBits.push(`累计 ${fmtPct(s.cacheHitRateCum)}`)
+    if (s.cacheHitRate !== null) hitBits.push(`最近 batch ${fmtPct(s.cacheHitRate)}`)
+    if (hitBits.length > 0) lines.push(`  缓存命中 ${hitBits.join(' / ')}`)
+    const tput = s.genThroughput !== null ? `${s.genThroughput.toFixed(0)} tok/s` : '—'
+    lines.push(`  吞吐 ${tput}${s.prefillThroughput !== null ? `（prefill ${s.prefillThroughput.toFixed(0)} tok/s）` : ''}`)
+    lines.push(`  本窗口延迟：TTFT ${fmtMs(s.latency.ttftMs)}，逐 token ${fmtMs(s.latency.itlMs)}，E2E ${fmtMs(s.latency.e2eMs)}${s.latency.queueMs !== null ? `，排队等待 ${fmtMs(s.latency.queueMs)}` : ''}（${s.latency.samples} 个新请求）`)
     if (s.spec !== null) {
-      lines.push(`  投机解码：接受长度 ${s.spec.acceptLength !== null ? s.spec.acceptLength.toFixed(2) : '—'}，接受率 ${fmtPct(s.spec.acceptRate)}${specAlgo !== null ? `（${specAlgo}）` : ''}`)
-    } else if (specAlgo !== null) {
+      const parts: string[] = []
+      if (s.spec.acceptLength !== null) parts.push(`接受长度 ${s.spec.acceptLength.toFixed(2)}`)
+      if (s.spec.acceptRate !== null) parts.push(`接受率 ${fmtPct(s.spec.acceptRate)}`)
+      if (parts.length > 0) lines.push(`  投机解码：${parts.join('，')}${specAlgo !== undefined ? `（${specAlgo}）` : ''}`)
+    } else if (specAlgo !== undefined) {
       lines.push(`  投机解码：${specAlgo}（尚未统计）`)
     }
     if (st !== undefined && st.samples > 1) {
-      lines.push(`  窗口统计（${st.samples} 点）：运行均值 ${st.avgRunning?.toFixed(1) ?? '—'}，排队均值 ${st.avgWaiting?.toFixed(1) ?? '—'}，KV 均值/峰值 ${fmtPct(st.avgTokenUsage)}/${fmtPct(st.maxTokenUsage)}${st.minFreeTokens !== null ? `，空闲最小 ${Math.round(st.minFreeTokens / 1000)}K` : ''}${st.evictedTokensTotal !== null && st.evictedTokensTotal > 0 ? `，窗口内驱逐 ${Math.round(st.evictedTokensTotal)} tok` : ''}，命中均值 ${fmtPct(st.avgCacheHitRate)}，TTFT 均值 ${fmtMs(st.avgTtftMs)}（${st.latencySamples} 点有延迟），吞吐均值 ${st.avgGenThroughput !== null ? `${st.avgGenThroughput.toFixed(0)} tok/s` : '—'}`)
+      const kvPart = st.avgTokenUsage !== null || st.maxTokenUsage !== null
+        ? `，KV 均值/峰值 ${fmtPct(st.avgTokenUsage)}/${fmtPct(st.maxTokenUsage)}`
+        : ''
+      const freePart = st.minFreeTokens !== null ? `，空闲最小 ${Math.round(st.minFreeTokens / 1000)}K` : ''
+      const evictPart = st.evictedTokensTotal !== null && st.evictedTokensTotal > 0 ? `，窗口内驱逐 ${Math.round(st.evictedTokensTotal)} tok` : ''
+      const hitPart = st.avgCacheHitRate !== null ? `，命中均值 ${fmtPct(st.avgCacheHitRate)}` : ''
+      lines.push(`  窗口统计（${st.samples} 点）：运行均值 ${st.avgRunning?.toFixed(1) ?? '—'}，排队均值 ${st.avgWaiting?.toFixed(1) ?? '—'}${kvPart}${freePart}${evictPart}${hitPart}，TTFT 均值 ${fmtMs(st.avgTtftMs)}（${st.latencySamples} 点有延迟），吞吐均值 ${st.avgGenThroughput !== null ? `${st.avgGenThroughput.toFixed(0)} tok/s` : '—'}`)
     }
   })
+  if (offline.length > 0) {
+    lines.push(`离线候选后端（未占卡；单卡分时，起服后自动接管监控）：${offline.join('；')}`)
+  }
   const report = value.prefills as PrefillReport | undefined
   if (report !== undefined) {
     if (report.events.length > 0) {
@@ -176,7 +215,7 @@ export function apply(ctx: Context, rawConfig?: HostConfig): void {
   const config = resolveConfig(rawConfig)
   const ledger = config.persist ? new Ledger() : null
   const trace = new PrefillTrace()
-  const sampler = new SglangSampler(config.servers, {
+  const sampler = new EngineSampler(config.servers, {
     intervalMs: config.intervalMs,
     historySize: config.historySize,
     timeoutMs: config.timeoutMs,
@@ -188,9 +227,9 @@ export function apply(ctx: Context, rawConfig?: HostConfig): void {
 
   ctx.effect(() => {
     sampler.start()
-    console.log(`[dsh-sglang-monitor-xg] sampler started (servers: ${config.servers.join(', ')}; interval ${config.intervalMs}ms, history ${config.historySize}, persist ${config.persist})`)
+    console.log(`[dsh-engine-monitor-xg] sampler started (servers: ${config.servers.join(', ')}; interval ${config.intervalMs}ms, history ${config.historySize}, persist ${config.persist})`)
     return () => sampler.dispose()
-  }, 'dsh-sglang-monitor-xg: sampler')
+  }, 'dsh-engine-monitor-xg: sampler')
 
   // ---------- Prefill 会话归属：DSH 会话事件 → 调用台账 ----------
   // 与 dsh-session-quality-xg 同构：session/created 批量重放该会话自身事件，
@@ -200,7 +239,7 @@ export function apply(ctx: Context, rawConfig?: HostConfig): void {
     try {
       trace.replaySession(String(session.id), session.ownEvents())
     } catch (error) {
-      console.warn(`[dsh-sglang-monitor-xg] session/created replay failed: ${String(error)}`)
+      console.warn(`[dsh-engine-monitor-xg] session/created replay failed: ${String(error)}`)
     }
   })
 
@@ -208,7 +247,7 @@ export function apply(ctx: Context, rawConfig?: HostConfig): void {
     try {
       trace.applyEvent(String(session.id), event)
     } catch (error) {
-      console.warn(`[dsh-sglang-monitor-xg] session/event listener failed: ${String(error)}`)
+      console.warn(`[dsh-engine-monitor-xg] session/event listener failed: ${String(error)}`)
     }
   })
 
@@ -249,37 +288,47 @@ export function apply(ctx: Context, rawConfig?: HostConfig): void {
       }
       json(res, 404, { error: 'not-found' })
     },
-  }), 'dsh-sglang-monitor-xg: rest api')
+  }), 'dsh-engine-monitor-xg: rest api')
 
-  ctx.effect(() => ctx.tools.register(defineTool({
-    name: 'sglang_metrics',
-    description: '查询本地 SGLang 推理后端（/v1/loads + /metrics）的引擎调度侧状态：在线情况、排队/运行/被抢占请求数、KV 运行使用率与池占用/空闲余量（恒等式：运行 + 可驱逐缓存 + 空闲 = 池；缓存活跃时空闲稳态≈0，属正常，池满压力看驱逐量）、本 tick 驱逐量、Mamba 状态使用率、缓存命中率（最近 batch + 进程累计）、生成吞吐、TTFT/逐 token/E2E/排队延迟（采样窗口均值）、投机解码接受长度/接受率，以及健康评估（离线/抢占中/显存压力/缓存驱逐/排队中/正常）与窗口统计。' +
-      '另附 Prefill 会话归属（时间窗近似 join：每个 prefill 事件 精确→某 DSH 会话 / 多候选 / 外部客户端，及当前在飞的 DSH 调用）——用于回答"SGLang 正在 Prefill 的是哪个会话"。' +
-      '用于推理评测时的后端观测与性能归因（与 system_metrics 的 GPU 硬件侧互补：本工具看队列/显存容量/调度延迟，system_metrics 看算力/带宽/功耗）。',
+  // ---------- agent 工具：engine_metrics（主名）+ sglang_metrics（兼容别名） ----------
+
+  const TOOL_DESCRIPTION = '查询本地推理后端（SGLang / Strata / Basalt / NInfer；引擎自动识别、在役后端自动跟随——单卡分时，在线者即在役者）的引擎调度侧状态：在线情况、排队/运行请求数、KV 运行使用率与池占用/空闲余量（SGLang 口径；恒等式：运行 + 可驱逐缓存 + 空闲 = 池，缓存活跃时空闲稳态≈0 属正常，池满压力看驱逐量）、本 tick 驱逐量、Mamba 状态使用率、缓存命中率（累计；SGLang 另有最近 batch 口径）、生成吞吐与 prefill 吞吐、TTFT/逐 token/E2E 延迟（采样窗口均值）、投机解码接受长度/接受率，以及健康评估（离线/排队中/正常等）与窗口统计。Strata/Basalt 不报告 KV token 池、抢占计数与最近 batch 命中（相应字段为 —）。NInfer 口径：KV 池占用含保留缓存镜像（无仅运行口径，tokenUsage 为 —；空闲余量 = LRU 驱逐/挂起前余量）、吞吐为窗口计数器差分、parked（KV 租约挂起）映射抢占字段、无延迟直方图（TTFT/E2E 与 prefill 会话归属对 NInfer 不可用）。' +
+    '另附 Prefill 会话归属（时间窗近似 join：每个 prefill 事件 精确→某 DSH 会话 / 多候选 / 外部客户端，及当前在飞的 DSH 调用）——用于回答"引擎正在 Prefill 的是哪个会话"。' +
+    '用于推理评测时的后端观测与性能归因（与 system_metrics 的 GPU 硬件侧互补：本工具看队列/显存容量/调度延迟，system_metrics 看算力/带宽/功耗）。'
+  const ALIAS_DESCRIPTION = '兼容别名：等同 engine_metrics（监控已泛化为 SGLang / Strata / Basalt / NInfer 多引擎，自动识别并跟随在役本地后端）。'
+
+  /**
+   * 两个工具定义共享的选项工厂。`as const` 断言保留 schema 的字面量类型
+   * （defineTool 的 const 泛型需要；预构建对象会把 type: 'number' 拓宽成
+   * string 而失配 ParameterSchemaSpec / ValueSchemaSpec）。
+   */
+  const toolOptions = (toolName: string, description: string) => ({
+    name: toolName,
+    description,
     parameters: {
-      window: { type: 'number', description: '统计窗口（采样点条数，默认 30，最大 300）；采样间隔由插件配置决定（默认 2s/点）' },
+      window: { type: 'number' as const, description: '统计窗口（采样点条数，默认 30，最大 300）；采样间隔由插件配置决定（默认 2s/点）' },
     },
     output: {
       schema: {
-        type: 'object',
-        additionalProperties: false,
+        type: 'object' as const,
+        additionalProperties: false as const,
         properties: {
-          ts: { type: 'number' },
-          window: { type: 'number' },
-          now: { type: 'json', description: '最新采样点 { ts, servers: [...] } 或 null' },
-          servers: { type: 'array', description: '每个后端的最新采样（ServerSample 数组）' },
-          profiles: { type: 'array', description: '每个后端的静态配置画像' },
-          stats: { type: 'array', description: '每个后端在 window 内的窗口统计' },
+          ts: { type: 'number' as const },
+          window: { type: 'number' as const },
+          now: { type: 'json' as const, description: '最新采样点 { ts, servers: [...] } 或 null' },
+          servers: { type: 'array' as const, description: '每个后端候选的最新采样（ServerSample 数组，含 engine 字段）' },
+          profiles: { type: 'array' as const, description: '每个后端候选的静态配置画像' },
+          stats: { type: 'array' as const, description: '每个后端候选在 window 内的窗口统计' },
           prefills: {
-            type: 'json',
+            type: 'json' as const,
             description:
               'Prefill 会话归属报告：events（最近 prefill 事件 + 候选会话 + 置信度 exact/ambiguous/external，最新在前）+ inFlight（当前在飞的 DSH 会话模型调用）',
           },
         },
       },
-      render: (_args, value) => [{ type: 'text', text: formatForModel(value) }],
+      render: (_args: unknown, value: Record<string, unknown>) => [{ type: 'text' as const, text: formatForModel(value) }],
     },
-    async execute(args) {
+    execute: async (args: { window?: number }) => {
       const window = Math.max(1, Math.min(Math.trunc(args.window ?? 30), 300))
       const now = sampler.latest()
       const servers = now?.servers ?? []
@@ -295,5 +344,9 @@ export function apply(ctx: Context, rawConfig?: HostConfig): void {
         prefills: trace.report(10),
       }
     },
-  })), 'dsh-sglang-monitor-xg: sglang_metrics tool')
+  })
+
+  ctx.effect(() => ctx.tools.register(defineTool(toolOptions('engine_metrics', TOOL_DESCRIPTION))), 'dsh-engine-monitor-xg: engine_metrics tool')
+
+  ctx.effect(() => ctx.tools.register(defineTool(toolOptions('sglang_metrics', ALIAS_DESCRIPTION))), 'dsh-engine-monitor-xg: sglang_metrics alias')
 }

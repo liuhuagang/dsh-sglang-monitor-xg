@@ -4,22 +4,30 @@
  * LocaleNamespaceMap so the framework synthesizes the typed `t` seat for
  * registered entries.
  *
- * @module dsh-sglang-monitor-xg/client/locales
+ * 引擎标签（SGLang / Strata / Basalt）是专有名词，不走字典。
+ *
+ * @module dsh-engine-monitor-xg/client/locales
  */
 
-export const NS = 'sglang-monitor'
+export const NS = 'engine-monitor'
 
 const zh = {
-  prefix: 'SGL',
+  barLoading: '引擎监控',
+  noActive: '无在线本地后端',
   queue: '队列',
   running: '运行',
-  phase: '阶段',
   phaseIdle: '空闲',
   phasePrefill: '预填充',
   phaseDecode: '解码中',
+  phaseLoading: '加载中',
   kv: 'KV',
+  cache: '缓存',
+  weights: '权重',
   state: '状态',
   evicted: '驱逐',
+  pool: '池',
+  free: '空',
+  kvNa: 'KV 无池口径',
   hit: '命中',
   ttft: 'TTFT',
   tps: 't/s',
@@ -31,8 +39,11 @@ const zh = {
   'health.memory': '显存压力',
   'health.retract': '抢占中',
   'health.offline': '离线',
-  profileTitle: '引擎配置',
-  samplesTitle: '近期采样',
+  fEngine: '引擎',
+  fVersion: '版本',
+  fModel: '模型',
+  fCtx: '上下文',
+  fStatus: '状态',
   summaryTitle: '窗口统计',
   colTime: '时间',
   colRunning: '运行',
@@ -45,15 +56,6 @@ const zh = {
   colTps: '吞吐',
   colPhase: '阶段',
   colHealth: '状态',
-  fVersion: '版本',
-  fModelPath: '模型',
-  fCtx: '上下文',
-  fKvDtype: 'KV 精度',
-  fAttn: '注意力',
-  fSpec: '投机算法',
-  fMaxRunning: '最大并发',
-  fMemFrac: '显存预留',
-  fStatus: '引擎状态',
   prefillTitle: 'Prefill 会话归属',
   prefColDone: '完成',
   prefColUncached: 'uncached',
@@ -69,16 +71,22 @@ const zh = {
 }
 
 const en: Record<keyof typeof zh, string> = {
-  prefix: 'SGL',
+  barLoading: 'engine monitor',
+  noActive: 'no local backend online',
   queue: 'queue',
   running: 'run',
-  phase: 'phase',
   phaseIdle: 'idle',
   phasePrefill: 'prefill',
   phaseDecode: 'decode',
+  phaseLoading: 'loading',
   kv: 'KV',
+  cache: 'cache',
+  weights: 'weights',
   state: 'state',
   evicted: 'evict',
+  pool: 'pool',
+  free: 'free',
+  kvNa: 'KV n/a',
   hit: 'hit',
   ttft: 'TTFT',
   tps: 't/s',
@@ -90,8 +98,11 @@ const en: Record<keyof typeof zh, string> = {
   'health.memory': 'memory pressure',
   'health.retract': 'retracting',
   'health.offline': 'offline',
-  profileTitle: 'Engine config',
-  samplesTitle: 'Recent samples',
+  fEngine: 'engine',
+  fVersion: 'version',
+  fModel: 'model',
+  fCtx: 'ctx',
+  fStatus: 'status',
   summaryTitle: 'Window stats',
   colTime: 'time',
   colRunning: 'run',
@@ -104,15 +115,6 @@ const en: Record<keyof typeof zh, string> = {
   colTps: 'tps',
   colPhase: 'phase',
   colHealth: 'health',
-  fVersion: 'version',
-  fModelPath: 'model',
-  fCtx: 'ctx',
-  fKvDtype: 'KV dtype',
-  fAttn: 'attention',
-  fSpec: 'spec algo',
-  fMaxRunning: 'max running',
-  fMemFrac: 'mem fraction',
-  fStatus: 'status',
   prefillTitle: 'Prefill session attribution',
   prefColDone: 'done',
   prefColUncached: 'uncached',
@@ -129,8 +131,8 @@ const en: Record<keyof typeof zh, string> = {
 
 declare module '@deepseek-ai/dsh-client-ui-slots' {
   interface LocaleNamespaceMap {
-    /** dsh-sglang-monitor-xg dictionary namespace. */
-    'sglang-monitor': keyof typeof zh
+    /** dsh-engine-monitor-xg dictionary namespace. */
+    'engine-monitor': keyof typeof zh
   }
 }
 

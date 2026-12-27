@@ -1,13 +1,16 @@
 {
-  "name": "dsh-sglang-monitor-xg",
-  "version": "0.4.4",
-  "description": "DSH SGLang 后端观测插件：轮询 /v1/loads 与 /metrics，Web 底栏显示排队/运行请求、KV 与 Mamba 状态使用率、缓存命中率、TTFT/逐 token 延迟、生成吞吐、投机解码接受度与健康徽标（离线/抢占中/显存压力/排队中/正常），sglang_metrics agent 工具 + JSONL 落盘。",
+  "name": "dsh-engine-monitor-xg",
+  "version": "0.6.0",
+  "description": "DSH 多引擎后端观测插件：轮询本地推理后端（SGLang /v1/loads + /metrics；Strata / Basalt /metrics；NInfer /stats + /metrics），引擎自动识别、在役后端自动跟随（单卡分时，在线者即在役者）；Web 底栏显示排队/运行请求、KV 使用率与驱逐、缓存命中率、TTFT/逐 token 延迟、生成吞吐、投机解码接受度与健康徽标；engine_metrics agent 工具（sglang_metrics 兼容别名）+ 采样 JSONL 落盘。",
   "keywords": [
     "deepseek",
     "deepseek-harness",
     "dsh",
     "plugin",
     "sglang",
+    "strata",
+    "basalt",
+    "ninfer",
     "llm",
     "inference",
     "monitor",
@@ -37,7 +40,7 @@
     "LICENSE"
   ],
   "license": "MIT",
-  "author": "dsh-sglang-monitor-xg contributors",
+  "author": "dsh-engine-monitor-xg contributors",
   "dsh": {
     "bundle": {
       "patch": "./cordis.patch.yml"

@@ -6,8 +6,13 @@
  * socket 时，池化请求会无限挂起），因此高频轮询必须用同步 XHR +
  * cache-busting。本地回环响应 <10ms，同步阻塞可忽略。
  *
- * @module dsh-sglang-monitor-xg/client/fetch
+ * Wire types mirror the host's src/types.ts (kept independent: the client
+ * bundle must not import host code).
+ *
+ * @module dsh-engine-monitor-xg/client/fetch
  */
+
+export type EngineKind = 'sglang' | 'strata' | 'basalt' | 'ninfer' | 'unknown'
 
 export interface LatencyStats {
   ttftMs: number | null
@@ -73,12 +78,14 @@ export interface PrefillReport {
 export interface ServerSample {
   ts: number
   baseUrl: string
+  /** engine adapter that produced this sample */
+  engine: EngineKind
   status: 'online' | 'offline'
   error: string | null
   model: string | null
   runningReqs: number | null
   waitingReqs: number | null
-  /** uncached prompt tokens awaiting prefill (queued + in-flight chunked remainder) */
+  /** uncached prompt tokens awaiting prefill (SGLang only) */
   waitingUncachedTokens: number | null
   retractedReqs: number | null
   maxRunningRequests: number | null
@@ -97,11 +104,13 @@ export interface ServerSample {
   cacheHitRateCum: number | null
   prefillEvent: PrefillEvent | null
   genThroughput: number | null
+  /** prompt-read throughput (Strata/Basalt; SGLang null) */
+  prefillThroughput: number | null
   spec: SpecStats | null
   latency: LatencyStats
   health: Health
-  /** engine operating phase: idle / prefill / decode */
-  phase: 'idle' | 'prefill' | 'decode'
+  /** engine operating phase: idle / prefill / decode / loading */
+  phase: 'idle' | 'prefill' | 'decode' | 'loading'
 }
 
 export interface SamplePoint {
@@ -132,21 +141,16 @@ export interface WindowStats {
   latencySamples: number
 }
 
-export interface SglangProfile {
+export interface EngineProfile {
   baseUrl: string
+  engine: EngineKind
   fetchedAt: number | null
   version: string | null
-  accelerator: string | null
-  modelPath: string | null
   servedModelName: string | null
-  status: string | null
   contextLength: number | null
-  kvCacheDtype: string | null
-  attentionBackend: string | null
-  speculativeAlgorithm: string | null
-  maxRunningRequests: number | null
-  memFractionStatic: number | null
-  chunkedPrefillSize: number | null
+  status: string | null
+  /** engine-specific static rows (technical key → display value) */
+  extra: Record<string, string>
 }
 
 export interface SnapshotResponse {
@@ -164,7 +168,7 @@ function getSync(path: string): unknown {
 /** Latest sample point (the 2s bar poll). */
 export function fetchSnapshotSync(): SamplePoint | null {
   try {
-    const body = getSync('/sglang-monitor/api/snapshot') as SnapshotResponse | null
+    const body = getSync('/engine-monitor/api/snapshot') as SnapshotResponse | null
     return body?.now ?? null
   } catch {
     return null
@@ -174,7 +178,7 @@ export function fetchSnapshotSync(): SamplePoint | null {
 /** Ring-buffer history for the expanded panel. */
 export function fetchHistorySync(window = 20): SamplePoint[] {
   try {
-    const body = getSync(`/sglang-monitor/api/history?window=${window}`) as { history: SamplePoint[] } | null
+    const body = getSync(`/engine-monitor/api/history?window=${window}`) as { history: SamplePoint[] } | null
     return body?.history ?? []
   } catch {
     return []
@@ -182,9 +186,9 @@ export function fetchHistorySync(window = 20): SamplePoint[] {
 }
 
 /** Static backend profiles (expanded panel). */
-export function fetchProfilesSync(): SglangProfile[] {
+export function fetchProfilesSync(): EngineProfile[] {
   try {
-    const body = getSync('/sglang-monitor/api/profile') as { profiles: SglangProfile[] } | null
+    const body = getSync('/engine-monitor/api/profile') as { profiles: EngineProfile[] } | null
     return body?.profiles ?? []
   } catch {
     return []
@@ -194,7 +198,7 @@ export function fetchProfilesSync(): SglangProfile[] {
 /** Per-server window stats (expanded panel). */
 export function fetchSummarySync(window = 60): WindowStats[] {
   try {
-    const body = getSync(`/sglang-monitor/api/summary?window=${window}`) as { summaries: WindowStats[] } | null
+    const body = getSync(`/engine-monitor/api/summary?window=${window}`) as { summaries: WindowStats[] } | null
     return body?.summaries ?? []
   } catch {
     return []
@@ -204,7 +208,7 @@ export function fetchSummarySync(window = 60): WindowStats[] {
 /** Prefill → session attribution (expanded panel; polled live while open). */
 export function fetchPrefillsSync(window = 30): PrefillReport | null {
   try {
-    return getSync(`/sglang-monitor/api/prefills?window=${window}`) as PrefillReport | null
+    return getSync(`/engine-monitor/api/prefills?window=${window}`) as PrefillReport | null
   } catch {
     return null
   }

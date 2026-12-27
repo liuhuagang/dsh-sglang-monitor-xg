@@ -1,10 +1,11 @@
 /**
  * PrefillTrace: host-side store joining DSH session model calls (fed by
- * `session/created` + `session/event`) with the SGLang prefill events
- * detected by the sampler every tick, and producing session attribution.
+ * `session/created` + `session/event`) with the engine prefill events
+ * detected by the sampler every tick (any supported engine — SGLang /
+ * Strata / Basalt), and producing session attribution.
  *
- * The join is approximate — SGLang exposes no per-request identity (see
- * logic.attributePrefills for the candidate rule):
+ * The join is approximate — no supported engine exposes per-request identity
+ * (see logic.attributePrefills for the candidate rule):
  *   - a DSH call is a candidate for a prefill event when it started within
  *     [event.ts − 3min, event.ts + 3s] and was still in flight then
  *     (or closed within a 5s grace)
@@ -14,7 +15,7 @@
  * In-memory only: after a DSH/plugin restart the ledger is empty and events
  * are 'external' until new calls start.
  *
- * @module dsh-sglang-monitor-xg/prefill-trace
+ * @module dsh-engine-monitor-xg/prefill-trace
  */
 
 import {

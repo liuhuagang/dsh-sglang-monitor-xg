@@ -1,5 +1,5 @@
 /**
- * Pure logic layer for dsh-sglang-monitor-xg.
+ * Pure logic layer for dsh-engine-monitor-xg.
  *
  * Everything the sampler decides is a pure function over strings / plain
  * JSON, so the whole observation semantics is unit-testable without any
@@ -8,17 +8,24 @@
  * - Prometheus text parsing (gauge lines + histogram _sum/_count pairs;
  *   buckets/HELP/TYPE lines ignored)
  * - latency window stats from histogram counter deltas (mean = Δsum/Δcount,
- *   aggregated across all label series; counter reset → null window)
+ *   aggregated across all label series; counter reset → null window; the
+ *   histogram names are engine-supplied — see engines.ts LatencyNames)
  * - cumulative prefix-cache hit rate from sglang:prefill_effective_tokens_total
  *   counter deltas (per-mode, all rank series summed; counter regression /
  *   server restart → accumulator reset and re-anchor)
- * - prefill event detection: sglang:time_to_first_token_seconds count deltas
- *   mark prefill completions; the exact uncached token sum comes from the
- *   sglang:uncached_prompt_tokens_histogram _sum/_count delta (observed per
- *   request at completion)
+ * - the same cumulative hit rate for the Strata/Basalt family via a generic
+ *   (hit, total) counter-pair accumulator (pairStep/pairRate) + per-counter
+ *   deltas (counterDelta) for speculative-draft windows
+ * - NInfer window throughput: per-tick rates from the cumulative token
+ *   counters (committed decode / computed prefill) — the engine's own
+ *   throughput gauges are slow-moving smoothed averages, so the deltas are
+ *   the honest window signal (tokenRatesSince)
+ * - prefill event detection: TTFT histogram count deltas mark prefill
+ *   completions (any engine); the uncached sizes are engine-specific (SGLang:
+ *   uncached_prompt_tokens_histogram Δsum; Strata/Basalt: Δprompt − Δcache-hit)
  * - DSH session call ledger (session events) and approximate prefill →
- *   session attribution (time-window join; SGLang exposes no per-request
- *   identity)
+ *   session attribution (time-window join; no supported engine exposes
+ *   per-request identity)
  * - cross-rank gauge selection: canonical rank (tp/pp/ep = 0 or absent)
  *   for state counters, worst (max) reading for usage/rate gauges
  * - /v1/loads aggregation across dp-rank schedulers (sum counters, max
@@ -27,20 +34,25 @@
  *   (free tokens) and per-tick eviction counter deltas
  *   (sglang:evicted_tokens_total)
  * - health assessment (offline > retract > memory pressure > evicting
- *   > queued > ok)
+ *   > queued > ok) — engine-agnostic: fields an engine does not report
+ *   stay null and do not trigger their badge
+ * - sample assembly: SGLang (buildServerSample), Strata/Basalt family
+ *   (buildFamilySample), NInfer (buildNinferSample) and offline candidates
+ *   (buildOfflineSample)
  * - window stats over the ring buffer
  *
- * @module dsh-sglang-monitor-xg/logic
+ * @module dsh-engine-monitor-xg/logic
  */
 
 import type {
+  EngineKind,
+  EnginePhase,
   Health,
   HealthKind,
   LatencyStats,
   PrefillEvent,
   ServerSample,
   SpecStats,
-  SglangPhase,
   WindowStats,
 } from './types.ts'
 
@@ -66,6 +78,41 @@ export type ParsedMetrics = {
   histograms: Record<string, HistogramSeries[]>
 }
 
+/**
+ * Parse one metric line: name + labels (quote-aware) + value. Null when the
+ * line is malformed. Label values may contain spaces and escaped quotes —
+ * Basalt model ids do (`Qwen3.8-Flash-Next NVIDIA-NVFP4`) — so the closing
+ * brace is the first `}` OUTSIDE a quoted value, not the line's last char.
+ */
+function splitMetricLine(line: string, labelRe: RegExp): { name: string; labels: Record<string, string>; value: number } | null {
+  const brace = line.indexOf('{')
+  if (brace < 0) {
+    const head = line.indexOf(' ')
+    if (head < 0) return null
+    const value = Number(line.slice(head + 1))
+    if (!Number.isFinite(value)) return null
+    return { name: line.slice(0, head), labels: {}, value }
+  }
+  let inQuotes = false
+  let close = -1
+  for (let i = brace + 1; i < line.length; i++) {
+    const ch = line[i]
+    if (inQuotes && ch === '\\') { i++; continue } // skip escaped char
+    if (ch === '"') { inQuotes = !inQuotes; continue }
+    if (ch === '}' && !inQuotes) { close = i; break }
+  }
+  if (close < 0) return null
+  const value = Number(line.slice(close + 1).trim())
+  if (!Number.isFinite(value)) return null
+  const name = line.slice(0, brace)
+  const labelStr = line.slice(brace + 1, close)
+  const labels: Record<string, string> = {}
+  labelRe.lastIndex = 0
+  let m: RegExpExecArray | null
+  while ((m = labelRe.exec(labelStr)) !== null) labels[m[1]] = m[2]
+  return { name, labels, value }
+}
+
 /** Parse a Prometheus text exposition into gauges + histogram sum/count. */
 export function parsePrometheus(text: string): ParsedMetrics {
   const out: ParsedMetrics = { gauges: {}, histograms: {} }
@@ -73,20 +120,9 @@ export function parsePrometheus(text: string): ParsedMetrics {
   for (const rawLine of text.split('\n')) {
     const line = rawLine.trim()
     if (line === '' || line.startsWith('#')) continue
-    const head = line.indexOf(' ')
-    if (head < 0) continue
-    const namePart = line.slice(0, head)
-    const value = Number(line.slice(head + 1))
-    if (!Number.isFinite(value)) continue
-    const brace = namePart.indexOf('{')
-    const name = brace >= 0 ? namePart.slice(0, brace) : namePart
-    let labels: Record<string, string> = {}
-    if (brace >= 0) {
-      const labelStr = namePart.slice(brace + 1, -1)
-      labelRe.lastIndex = 0
-      let m: RegExpExecArray | null
-      while ((m = labelRe.exec(labelStr)) !== null) labels[m[1]] = m[2]
-    }
+    const parsedLine = splitMetricLine(line, labelRe)
+    if (parsedLine === null) continue
+    const { name, labels, value } = parsedLine
     if (name.endsWith('_count')) {
       const base = name.slice(0, -6)
       const arr = (out.histograms[base] ??= [])
@@ -164,18 +200,27 @@ export function histogramWindows(
   return { windows, baseline }
 }
 
+/** Histogram base names for the latency pipeline (per-engine constants live in engines.ts). */
+export type LatencyNames = {
+  ttft: string
+  itl: string
+  e2e: string
+  /** null = the engine exposes no queue-time histogram */
+  queue: string | null
+}
+
 function toMs(base: string, windows: Record<string, HistWindow>): { ms: number | null; count: number } {
   const w = windows[base]
   if (w === undefined || w.mean === null) return { ms: null, count: 0 }
   return { ms: Math.max(0, w.mean * 1000), count: w.count }
 }
 
-/** Latency window stats for the four latency histograms SGLang exposes. */
-export function latencyFromWindows(windows: Record<string, HistWindow>): LatencyStats {
-  const ttft = toMs('sglang:time_to_first_token_seconds', windows)
-  const itl = toMs('sglang:inter_token_latency_seconds', windows)
-  const e2e = toMs('sglang:e2e_request_latency_seconds', windows)
-  const queue = toMs('sglang:queue_time_seconds', windows)
+/** Latency window stats from the engine's latency histograms (name-mapped per engine). */
+export function latencyFromWindows(windows: Record<string, HistWindow>, names: LatencyNames): LatencyStats {
+  const ttft = toMs(names.ttft, windows)
+  const itl = toMs(names.itl, windows)
+  const e2e = toMs(names.e2e, windows)
+  const queue = names.queue === null ? { ms: null, count: 0 } : toMs(names.queue, windows)
   return {
     ttftMs: ttft.ms,
     itlMs: itl.ms,
@@ -258,15 +303,187 @@ export function prefillHitRate(state: PrefillHitState | null): number | null {
 }
 
 // ---------------------------------------------------------------------------
+// Cumulative prefix-cache hit rate — counter pair (Strata/Basalt family)
+// ---------------------------------------------------------------------------
+
+/**
+ * Cumulative accumulator over a (hit, total) counter pair — Strata/Basalt
+ * prefix-cache semantics: `total` = prompt tokens looked up in the prompt
+ * cache, `hit` = tokens the cache already served. Anchoring mirrors
+ * prefillHitCumulative: first observation anchors (no delta); any
+ * regression (server restart) resets and re-anchors; an absent counter
+ * carries the previous state through.
+ */
+export type PairState = {
+  /** uncached (compute-read) tokens accumulated since the anchor */
+  uncached: number
+  /** cache-served tokens accumulated since the anchor */
+  hit: number
+  /** counter values at the last poll (null = not observed yet) */
+  baseline: { hit: number; total: number } | null
+}
+
+/** Per-tick growth of the (hit, total) pair. */
+export type PairDelta = { hit: number; total: number }
+
+export type PairStep = { state: PairState; delta: PairDelta | null }
+
+/**
+ * Advance the pair accumulator by one poll (pure). `delta` (null on anchor /
+ * regression / absent counters) is the per-tick (hit, total) growth — for
+ * the family engines the window's uncached tokens ≈ total − hit.
+ */
+export function pairStep(prev: PairState | null, hit: number | null, total: number | null): PairStep {
+  if (hit === null || total === null) {
+    return { state: prev ?? { uncached: 0, hit: 0, baseline: null }, delta: null }
+  }
+  const base = prev?.baseline ?? null
+  if (base === null || hit < base.hit || total < base.total) {
+    // first observation, or counter regression (server restart) → anchor
+    return { state: { uncached: 0, hit: 0, baseline: { hit, total } }, delta: null }
+  }
+  const dHit = hit - base.hit
+  const dTotal = total - base.total
+  return {
+    state: {
+      uncached: (prev?.uncached ?? 0) + (dTotal - dHit),
+      hit: (prev?.hit ?? 0) + dHit,
+      baseline: { hit, total },
+    },
+    delta: { hit: dHit, total: dTotal },
+  }
+}
+
+/** Cumulative prefix-cache hit rate (0..1) from the pair accumulator; null until traffic accrues. */
+export function pairRate(state: PairState | null): number | null {
+  if (state === null || state.baseline === null) return null
+  const total = state.uncached + state.hit
+  return total > 0 ? state.hit / total : null
+}
+
+/**
+ * Counter delta for one poll (pure): null when either side is unknown or the
+ * counter regressed (restart — the caller re-anchors by storing the fresh
+ * value as the new baseline). Non-negative otherwise (0 = idle).
+ */
+export function counterDelta(prev: number | null, now: number | null): number | null {
+  if (prev === null || now === null) return null
+  const d = now - prev
+  return d < 0 ? null : d
+}
+
+// ---------------------------------------------------------------------------
+// Family-engine spec stats (cumulative draft counters → window stats)
+// ---------------------------------------------------------------------------
+
+/** Speculative-draft counter anchor (cumulative counters; null = not observed). */
+export type SpecAnchorState = { offered: number | null; accepted: number | null; pos1: number | null }
+
+export type SpecStep = { spec: SpecStats | null; anchor: SpecAnchorState | null }
+
+/**
+ * One poll of the family engines' speculative-draft counters (pure):
+ * window accept rate = Δaccepted/Δoffered; Basalt additionally reports
+ * per-position offers — position-1 offers = verify steps, so accept length
+ * ≈ 1 + Δaccepted/Δpos1 (the verified token itself + accepted drafts).
+ * Strata has no step counter → length stays null. Regression (restart)
+ * re-anchors with no delta; all counters absent → null/null.
+ */
+export function specStepFrom(
+  prev: SpecAnchorState | null,
+  offered: number | null,
+  accepted: number | null,
+  pos1: number | null,
+): SpecStep {
+  if (offered === null && accepted === null && pos1 === null) return { spec: null, anchor: null }
+  const dOff = counterDelta(prev?.offered ?? null, offered)
+  const dAcc = counterDelta(prev?.accepted ?? null, accepted)
+  const dPos = counterDelta(prev?.pos1 ?? null, pos1)
+  const anchor: SpecAnchorState = { offered, accepted, pos1 }
+  const acceptRate = dOff !== null && dOff > 0 && dAcc !== null ? dAcc / dOff : null
+  const acceptLength = dPos !== null && dPos > 0 && dAcc !== null ? 1 + dAcc / dPos : null
+  if (acceptRate === null && acceptLength === null) return { spec: null, anchor }
+  return { spec: { acceptLength, acceptRate }, anchor }
+}
+
+/**
+ * Uncached-token estimate for a family-engine prefill window (pure):
+ * Δtotal − Δhit of the prefix-cache counter pair, floored at 0; null when
+ * the pair did not advance this tick.
+ */
+export function familyUncachedDelta(delta: PairDelta | null): { tokens: number | null; requests: number | null } | null {
+  if (delta === null || delta.total <= 0) return null
+  return { tokens: Math.max(0, Math.round(delta.total - delta.hit)), requests: null }
+}
+
+// ---------------------------------------------------------------------------
+// NInfer window throughput (token-counter deltas)
+// ---------------------------------------------------------------------------
+
+/**
+ * Anchor for the NInfer window-throughput pipeline: the cumulative token
+ * counters (committed decode / computed prefill) plus the poll time. The
+ * engine's own throughput gauges (/stats `throughput_tokens_per_second`)
+ * are slow-moving smoothed averages that barely react to current activity,
+ * so per-tick rates are derived from counter deltas instead.
+ */
+export type TokenRateAnchor = { decode: number; prefill: number; ts: number }
+
+export type TokenRateStep = {
+  /** decode tokens/s over the tick interval; null on anchor / regression / missing counters */
+  decode: number | null
+  /** prefill (computed) tokens/s over the tick interval; same null rules */
+  prefill: number | null
+  /** the new anchor (null when the counters were missing this poll) */
+  anchor: TokenRateAnchor | null
+}
+
+/**
+ * Advance the token-counter window by one poll (pure):
+ * - counters missing this poll (e.g. /metrics down) → previous anchor
+ *   carried through, no rates
+ * - first observation → anchor, no rates
+ * - counter regression (engine restart) → re-anchor, no rates
+ * - otherwise rates = Δcounter / Δt (0 = idle tick, which is exact)
+ */
+export function tokenRatesSince(
+  prev: TokenRateAnchor | null,
+  decode: number | null,
+  prefill: number | null,
+  nowMs: number,
+): TokenRateStep {
+  if (decode === null || prefill === null) {
+    return { decode: null, prefill: null, anchor: prev }
+  }
+  if (prev === null) {
+    return { decode: null, prefill: null, anchor: { decode, prefill, ts: nowMs } }
+  }
+  if (decode < prev.decode || prefill < prev.prefill) {
+    // counter regression (engine restart) → re-anchor, no window
+    return { decode: null, prefill: null, anchor: { decode, prefill, ts: nowMs } }
+  }
+  const dtSec = (nowMs - prev.ts) / 1000
+  if (dtSec <= 0) {
+    return { decode: null, prefill: null, anchor: { decode, prefill, ts: nowMs } }
+  }
+  return {
+    decode: (decode - prev.decode) / dtSec,
+    prefill: (prefill - prev.prefill) / dtSec,
+    anchor: { decode, prefill, ts: nowMs },
+  }
+}
+
+// ---------------------------------------------------------------------------
 // Prefill events (TTFT count deltas) + session attribution
 // ---------------------------------------------------------------------------
 
 /**
  * Poll-to-poll anchor state for prefill event detection. `ttftCount` is the
- * summed `sglang:time_to_first_token_seconds` count (all label series). The
- * uncached-token sums need no anchor of their own: they come from the
- * `sglang:uncached_prompt_tokens_histogram` _sum/_count window (Δsum is the
- * exact uncached token sum of the requests that completed in the window).
+ * summed TTFT histogram count (all label series) of the engine's first-token
+ * latency histogram — the engine-agnostic "prefills completed" signal. The
+ * uncached sizes need no anchor of their own: the caller supplies the
+ * window's values (SGLang: uncached_prompt_tokens_histogram Δsum/Δcount;
+ * Strata/Basalt: Δprompt − Δcache-hit).
  */
 export type PrefillEventState = {
   ttftCount: number | null
@@ -280,12 +497,9 @@ export type PrefillEventResult = {
 
 /**
  * Detect new prefill completions in one poll (pure):
- * - `sglang:time_to_first_token_seconds` count delta > 0 → a PrefillEvent
- *   with that many completed prefills, the exact uncached prompt token sum
- *   of the requests that COMPLETED in the window (Δsum of
- *   `sglang:uncached_prompt_tokens_histogram` — observed per request at
- *   completion, so long decodes can push a prefill's size into a later
- *   tick), and the same-tick `num_waiting_uncached_tokens` from /v1/loads
+ * - TTFT histogram count delta > 0 → a PrefillEvent with that many completed
+ *   prefills, the caller-supplied uncached sizes (engine-specific source),
+ *   and the same-tick `num_waiting_uncached_tokens` from /v1/loads (SGLang)
  * - first observation (or count regression = backend restart) → anchor
  *   state, no event
  * - ttft count absent this poll (transient parse miss) → previous state
@@ -294,13 +508,11 @@ export type PrefillEventResult = {
  */
 export function prefillEventsSince(
   prev: PrefillEventState | null,
-  parsed: ParsedMetrics,
-  uncachedWindow: HistWindow | null,
+  ttftCount: number | null,
+  uncached: { tokens: number | null; requests: number | null } | null,
   waitingUncached: number | null,
   nowMs: number,
 ): PrefillEventResult {
-  const ttftSeries = parsed.histograms['sglang:time_to_first_token_seconds']
-  const ttftCount = ttftSeries === undefined ? null : ttftSeries.reduce((a, s) => a + s.count, 0)
   const state = (): PrefillEventState => ({ ttftCount })
   if (prev === null || prev.ttftCount === null) {
     return { state: state(), event: null }
@@ -313,19 +525,13 @@ export function prefillEventsSince(
     // delta < 0: counter regression (restart) → re-anchor; delta = 0: idle
     return { state: state(), event: null }
   }
-  let uncachedTokens: number | null = null
-  let uncachedRequests: number | null = null
-  if (uncachedWindow !== null && uncachedWindow.count > 0 && uncachedWindow.mean !== null) {
-    uncachedRequests = uncachedWindow.count
-    uncachedTokens = Math.round(uncachedWindow.mean * uncachedWindow.count)
-  }
   return {
     state: state(),
     event: {
       ts: nowMs,
       completions: delta,
-      uncachedTokens,
-      uncachedRequests,
+      uncachedTokens: uncached?.tokens ?? null,
+      uncachedRequests: uncached?.requests ?? null,
       waitingUncached,
     },
   }
@@ -955,17 +1161,12 @@ export function assessHealth(s: {
 }
 
 // ---------------------------------------------------------------------------
-// SGLang phase inference (from request counters)
+// Phase inference (from request counters / engine state)
 // ---------------------------------------------------------------------------
 
-const PHASE_LABELS: Record<SglangPhase, string> = {
-  idle: '空闲',
-  prefill: '预填充',
-  decode: '解码中',
-}
-
 /**
- * Infer the SGLang engine operating phase from scheduler counters.
+ * Infer the SGLang engine operating phase from scheduler counters
+ * (Strata/Basalt map their live.state instead — engines.phaseFromState).
  * Semantics:
  * - waitingUncachedTokens > 0 → 'prefill': uncached prompt tokens are
  *   awaiting prefill compute. This covers BOTH queued requests AND an
@@ -989,7 +1190,7 @@ export function computePhase(
   waitingReqs: number | null,
   runningReqs: number | null,
   waitingUncachedTokens: number | null,
-): SglangPhase {
+): EnginePhase {
   const uncached = waitingUncachedTokens ?? 0
   if (uncached > 0) return 'prefill'
   if ((waitingReqs ?? 0) > 0) return 'prefill'
@@ -1005,6 +1206,7 @@ export function computePhase(
  * Merge one tick's observations into a ServerSample. Field priority:
  * /v1/loads (authoritative scheduler state) → /metrics gauges (fallback /
  * supplement, e.g. mamba_usage only exists in metrics) → null.
+ * SGLang-specific; the Strata/Basalt family assembles via buildFamilySample.
  */
 export function buildServerSample(args: {
   baseUrl: string
@@ -1038,6 +1240,7 @@ export function buildServerSample(args: {
   const sample: ServerSample = {
     ts: args.now,
     baseUrl: args.baseUrl,
+    engine: 'sglang',
     status: loads !== null || gauges !== null ? 'online' : 'offline',
     error: args.error,
     model: args.model,
@@ -1061,6 +1264,7 @@ export function buildServerSample(args: {
     cacheHitRateCum: args.cacheHitRateCum ?? null,
     prefillEvent: args.prefillEvent ?? null,
     genThroughput: pick(loads?.genThroughput ?? null, gauges?.genThroughput ?? null),
+    prefillThroughput: null, // SGLang 无 prefill 吞吐 gauge（Strata/Basalt 才有）
     spec: spec.acceptLength === null && spec.acceptRate === null ? null : spec,
     latency: args.latency,
     health: assessHealth({
@@ -1077,6 +1281,229 @@ export function buildServerSample(args: {
     phase: computePhase(waiting, running, loads?.waitingUncachedTokens ?? null),
   }
   return sample
+}
+
+/**
+ * Merge one Strata/Basalt-family tick into a ServerSample. The engine's live
+ * shape (engines.FamilyLive) maps onto the normalized fields; engine-absent
+ * fields (KV token pool, retraction, mamba, last-batch hit rate) stay null
+ * and the bar/tool degrade to — for them.
+ */
+/**
+ * Merge one NInfer tick into a ServerSample. The live shape (engines.NinferLive,
+ * from /stats or the degraded /metrics tier) plus the /metrics counters drive
+ * the normalized fields. NInfer-specific mappings (all documented in the README):
+ * - retractedReqs = `ninfer:parked_requests` — requests suspended because
+ *   their device-KV lease could not grow (the closest analog to SGLang
+ *   retraction: same "KV capacity stall" health semantics)
+ * - numUsedTokens / maxTotalTokens = device KV occupancy / capacity; the
+ *   occupancy INCLUDES retained cache images (no running-only split exists),
+ *   so kvPoolUsage is plain pool occupancy and kvFreeTokens is the headroom
+ *   before LRU eviction / parking — tokenUsage stays null (no
+ *   memory-pressure badge: a full-but-cached pool is NInfer's normal state)
+ * - genThroughput / prefillThroughput = window counter deltas, activity-gated
+ *   by the caller (see sampler.sampleNinfer)
+ * - no latency histograms → latency stays empty; no TTFT-count source → no
+ *   prefill events (prefillEvent always null)
+ */
+export function buildNinferSample(args: {
+  baseUrl: string
+  now: number
+  live: {
+    phase: EnginePhase
+    running: number | null
+    waiting: number | null
+    maxRunning: number | null
+    numUsedTokens: number | null
+    maxTotalTokens: number | null
+  } | null
+  error: string | null
+  model: string | null
+  /** cumulative prefix-cache hit rate (see pairRate) */
+  cacheHitRateCum: number | null
+  /** speculative stats from draft-counter window deltas */
+  spec: SpecStats | null
+  /** ninfer:parked_requests — KV-lease suspensions (the retract analog) */
+  parked: number | null
+  /** window counter-delta rates, activity-gated by the caller (tokens/s) */
+  genThroughput: number | null
+  prefillThroughput: number | null
+}): ServerSample {
+  const { live } = args
+  const online = live !== null
+  // NInfer's occupancy is the whole pool (live + retained cache): the
+  // evictable term is folded in, so the shared pool helpers take 0 for it.
+  const pool = poolUsage(live?.numUsedTokens ?? null, 0, live?.maxTotalTokens ?? null)
+  const free = kvFreeTokens(live?.numUsedTokens ?? null, 0, live?.maxTotalTokens ?? null)
+  return {
+    ts: args.now,
+    baseUrl: args.baseUrl,
+    engine: 'ninfer',
+    status: online ? 'online' : 'offline',
+    error: args.error,
+    model: args.model,
+    runningReqs: live?.running ?? null,
+    waitingReqs: live?.waiting ?? null,
+    waitingUncachedTokens: null,
+    retractedReqs: args.parked,
+    maxRunningRequests: live?.maxRunning ?? null,
+    tokenUsage: null,
+    mambaUsage: null,
+    numUsedTokens: live?.numUsedTokens ?? null,
+    maxTotalTokens: live?.maxTotalTokens ?? null,
+    kvEvictableTokens: null,
+    kvPoolUsage: pool,
+    kvFreeTokens: free,
+    evictedTokensWindow: null,
+    weightGb: null,
+    kvCacheGb: null,
+    graphGb: null,
+    cacheHitRate: null,
+    cacheHitRateCum: args.cacheHitRateCum,
+    prefillEvent: null,
+    genThroughput: args.genThroughput,
+    prefillThroughput: args.prefillThroughput,
+    spec: args.spec,
+    latency: { ttftMs: null, itlMs: null, e2eMs: null, queueMs: null, samples: 0 },
+    health: assessHealth({
+      status: online ? 'online' : 'offline',
+      error: args.error,
+      retractedReqs: args.parked,
+      tokenUsage: null, // no running-only gauge → no memory-pressure badge
+      mambaUsage: null,
+      evictedTokens: null, // no device-eviction counter on NInfer
+      kvPoolUsage: pool,
+      kvFreeTokens: free,
+      waitingReqs: live?.waiting ?? null,
+    }),
+    phase: live?.phase ?? 'idle',
+  }
+}
+
+export function buildFamilySample(args: {
+  baseUrl: string
+  engine: 'strata' | 'basalt'
+  now: number
+  live: {
+    phase: EnginePhase
+    running: number | null
+    waiting: number | null
+    tokS: number | null
+    prefillTokS: number | null
+    weightGb: number | null
+    kvCacheGb: number | null
+  }
+  latency: LatencyStats
+  error: string | null
+  model: string | null
+  /** cumulative prefix-cache hit rate (see pairRate) */
+  cacheHitRateCum: number | null
+  /** prefill event detected this tick (see prefillEventsSince) */
+  prefillEvent: PrefillEvent | null
+  /** speculative stats from draft-counter window deltas */
+  spec: SpecStats | null
+}): ServerSample {
+  const { live } = args
+  return {
+    ts: args.now,
+    baseUrl: args.baseUrl,
+    engine: args.engine,
+    status: 'online',
+    error: args.error,
+    model: args.model,
+    runningReqs: live.running,
+    waitingReqs: live.waiting,
+    waitingUncachedTokens: null,
+    retractedReqs: null,
+    maxRunningRequests: null,
+    tokenUsage: null,
+    mambaUsage: null,
+    numUsedTokens: null,
+    maxTotalTokens: null,
+    kvEvictableTokens: null,
+    kvPoolUsage: null,
+    kvFreeTokens: null,
+    evictedTokensWindow: null,
+    weightGb: live.weightGb,
+    kvCacheGb: live.kvCacheGb,
+    graphGb: null,
+    cacheHitRate: null,
+    cacheHitRateCum: args.cacheHitRateCum,
+    prefillEvent: args.prefillEvent,
+    genThroughput: live.tokS,
+    prefillThroughput: live.prefillTokS,
+    spec: args.spec,
+    latency: args.latency,
+    health: assessHealth({
+      status: 'online',
+      error: args.error,
+      retractedReqs: null,
+      tokenUsage: null,
+      mambaUsage: null,
+      evictedTokens: null,
+      kvPoolUsage: null,
+      kvFreeTokens: null,
+      waitingReqs: live.waiting,
+    }),
+    phase: live.phase,
+  }
+}
+
+/**
+ * Offline sample for a candidate that could not be sampled: unknown engine
+ * (no signature), a foreign engine answering on a known port, or a fetch
+ * failure. Keeps the last known engine label when there is one.
+ */
+export function buildOfflineSample(args: {
+  baseUrl: string
+  engine: EngineKind
+  now: number
+  error: string
+  model: string | null
+}): ServerSample {
+  return {
+    ts: args.now,
+    baseUrl: args.baseUrl,
+    engine: args.engine,
+    status: 'offline',
+    error: args.error,
+    model: args.model,
+    runningReqs: null,
+    waitingReqs: null,
+    waitingUncachedTokens: null,
+    retractedReqs: null,
+    maxRunningRequests: null,
+    tokenUsage: null,
+    mambaUsage: null,
+    numUsedTokens: null,
+    maxTotalTokens: null,
+    kvEvictableTokens: null,
+    kvPoolUsage: null,
+    kvFreeTokens: null,
+    evictedTokensWindow: null,
+    weightGb: null,
+    kvCacheGb: null,
+    graphGb: null,
+    cacheHitRate: null,
+    cacheHitRateCum: null,
+    prefillEvent: null,
+    genThroughput: null,
+    prefillThroughput: null,
+    spec: null,
+    latency: { ttftMs: null, itlMs: null, e2eMs: null, queueMs: null, samples: 0 },
+    health: assessHealth({
+      status: 'offline',
+      error: args.error,
+      retractedReqs: null,
+      tokenUsage: null,
+      mambaUsage: null,
+      evictedTokens: null,
+      kvPoolUsage: null,
+      kvFreeTokens: null,
+      waitingReqs: null,
+    }),
+    phase: 'idle',
+  }
 }
 
 // ---------------------------------------------------------------------------
